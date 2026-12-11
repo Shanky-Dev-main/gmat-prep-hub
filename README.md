@@ -39,8 +39,10 @@ tools/serve.ps1  local static server for testing
 RC passages, MSR tabs and TA tables live in `stimuli` and are linked by `stimulus_id`.
 
 ## Adding a user
-1. They create an account on the site.
+Sign-in is username + password. There is no public sign-up: the database refuses any account not created by the admin function.
+1. Claude runs `select public.admin_create_user('Username', 'Display Name', 'password');` in Supabase SQL.
 2. Claude fills in their `profiles` row (target, test date, focus), loads any official mock data, and adds a note in `profiles/`.
-3. Sets made for them use `sets.for_user`; sets with `for_user = null` are shared.
+3. Sets with `for_user = null` (all sectionals and mocks so far) are shared by everyone; each person's attempts, stats and analysis are their own. Sets made for one person use `sets.for_user`.
+4. They can change their password on the Profile page.
 
 Row-level security keeps every user's attempts, responses, error log and mocks private to them.

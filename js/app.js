@@ -55,39 +55,30 @@ async function loadQuestions(ids) {
 }
 
 // ---------- views ----------
+// Accounts are created by the site owner; each username maps to an internal sign-in address.
+const usernameToEmail = u => `${u.trim().toLowerCase()}@users.gmat-prep-hub.app`;
+
 function viewLogin() {
   app.innerHTML = `<div class="login"><div class="login-card">
     <h1>GMAT Prep Hub</h1>
-    <div class="tabs"><button class="tab active" data-m="in" type="button">Sign in</button><button class="tab" data-m="up" type="button">Create account</button></div>
     <form class="login-form">
-      <label class="name-row" hidden>Your name<input name="name" autocomplete="name"></label>
-      <label>Email<input name="email" type="email" required autocomplete="email"></label>
-      <label>Password<input name="password" type="password" required minlength="8" autocomplete="current-password"></label>
+      <label>Username<input name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+      <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
       <button class="btn primary" type="submit">Sign in</button>
-      <p class="msg"></p>
-    </form></div></div>`;
-  let mode = 'in';
+      <p class="msg" role="status"></p>
+    </form>
+    <p class="muted small-note">Accounts are set up by the site owner.</p></div></div>`;
   const form = app.querySelector('.login-form');
-  app.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
-    mode = t.dataset.m;
-    app.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === t));
-    form.querySelector('.name-row').hidden = mode !== 'up';
-    form.querySelector('button[type=submit]').textContent = mode === 'up' ? 'Create account' : 'Sign in';
-  }));
+  form.username.focus();
   form.addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(form); const msg = form.querySelector('.msg');
-    msg.textContent = 'Working…';
-    if (mode === 'up') {
-      const { data, error } = await sb.auth.signUp({ email: fd.get('email'), password: fd.get('password'), options: { data: { display_name: fd.get('name') }, emailRedirectTo: location.origin } });
-      if (error) { msg.textContent = error.message; return; }
-      msg.textContent = data.session ? 'Account created.' : 'Account created. Check your email to confirm it, then sign in.';
-      if (data.session) route();
-    } else {
-      const { error } = await sb.auth.signInWithPassword({ email: fd.get('email'), password: fd.get('password') });
-      if (error) { msg.textContent = error.message; return; }
-      location.hash = '#/today'; route();
-    }
+    const btn = form.querySelector('button[type=submit]');
+    msg.textContent = 'Signing in…'; btn.disabled = true;
+    const { error } = await sb.auth.signInWithPassword({ email: usernameToEmail(fd.get('username')), password: fd.get('password') });
+    btn.disabled = false;
+    if (error) { msg.textContent = /invalid/i.test(error.message) ? 'Wrong username or password.' : error.message; return; }
+    if (location.hash === '#/today') route(); else location.hash = '#/today';
   });
 }
 
@@ -408,7 +399,20 @@ async function viewProfile() {
     <label>Test date<input name="test_date" type="date" value="${profile.test_date ?? ''}"></label>
     <label class="chk"><input type="checkbox" name="confirm" ${profile.focus?.confirm_responses === true ? 'checked' : ''}> Ask "Response Confirmation" after each answer</label>
     <button class="btn primary" type="submit">Save</button></form></div>
+    <div class="card"><h2>Change password</h2><form class="pw row wrap">
+      <label>Username<input value="${esc(profile.username || '')}" readonly autocomplete="username"></label>
+      <label>New password<input name="pw1" type="password" minlength="8" required autocomplete="new-password"></label>
+      <label>Repeat new password<input name="pw2" type="password" minlength="8" required autocomplete="new-password"></label>
+      <button class="btn" type="submit">Change password</button></form></div>
     ${profile.focus?.summary ? `<div class="card"><h2>Your focus areas</h2><div class="plan">${profile.focus.summary}</div></div>` : ''}`;
+  main.querySelector('.pw').addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = e.target;
+    if (f.pw1.value !== f.pw2.value) { flash(main, 'The two passwords do not match.', 'err'); return; }
+    const { error } = await sb.auth.updateUser({ password: f.pw1.value });
+    if (error) { flash(main, error.message, 'err'); return; }
+    f.reset(); flash(main, 'Password changed.');
+  });
   main.querySelector('.prof').addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -424,12 +428,12 @@ async function route() {
   session = data.session;
   const hash = location.hash.replace(/^#\/?/, '') || 'today';
   if (!session) { viewLogin(); return; }
-  if (!profile || profile.id !== session.user.id) {
-    profile = await must(sb.from('profiles').select('*').eq('id', session.user.id).single());
-  }
   const [name, arg] = hash.split('/');
   const views = { practice: viewPractice, set: viewSet, result: viewResult, errors: viewErrors, analytics: viewAnalytics, profile: viewProfile, q: viewQuestion };
   try {
+    if (!profile || profile.id !== session.user.id) {
+      profile = await must(sb.from('profiles').select('*').eq('id', session.user.id).single());
+    }
     await (views[name] || viewToday)(arg);
   } catch (err) {
     app.innerHTML = `<div class="boot">Something went wrong: ${esc(err.message)} <a href="#/today">Back</a></div>`;
