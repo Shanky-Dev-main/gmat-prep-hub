@@ -24,7 +24,7 @@ const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); r
 const levelTag = q => q.level_band ? `<span class="lvl">${esc(q.level_band)} level</span>` : esc(q.difficulty || '');
 
 function shell(active, inner) {
-  const nav = [['today', 'Today'], ['practice', 'Practice'], ['errors', 'Error Log'], ['analytics', 'Analytics'], ['profile', 'Profile']];
+  const nav = [['today', 'Today'], ['practice', 'Practice'], ['errors', 'Error Log'], ['analytics', 'Analytics'], ['mine', 'My questions'], ['profile', 'Profile']];
   app.innerHTML = `<div class="hub">
     <header class="hub-head"><div class="brand">GMAT Prep Hub</div>
       <nav>${nav.map(([k, l]) => `<a href="#/${k}" class="${active === k ? 'active' : ''}">${l}</a>`).join('')}</nav>
@@ -164,7 +164,8 @@ async function viewPractice() {
   <div class="card"><form class="builder">
     <div class="row"><label>Section<select name="section">${Object.entries(SEC_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
       <label>Questions<input name="count" type="number" min="1" max="40" value="10"></label>
-      <label>Minutes per question<input name="pace" type="number" step="0.01" min="0.5" max="6" value=""></label></div>
+      <label>Minutes per question<input name="pace" type="number" step="0.01" min="0.5" max="6" value=""></label>
+      <label>Questions from<select name="src"><option value="all">Bank and my questions</option><option value="bank">Question bank only</option><option value="mine">My questions only</option></select></label></div>
     <div class="row types"></div>
     <div class="row"><span class="lbl">Difficulty</span>${['easy', 'medium', 'hard', '700+'].map(d => `<label class="chk"><input type="checkbox" name="diff" value="${d}" ${d !== 'easy' ? 'checked' : ''}> ${d}</label>`).join('')}</div>
     <p class="muted">Sets only use questions you haven't seen before. To revisit a missed question, open it from your error log.</p>
@@ -182,7 +183,7 @@ async function viewPractice() {
   };
   form.section.addEventListener('change', drawTypes); drawTypes();
 
-  const bankRows = await must(sb.from('questions').select('section,qtype,difficulty'));
+  const bankRows = await fetchAll(() => sb.from('questions').select('section,qtype,difficulty').order('id'));
   const agg = {};
   bankRows.forEach(q => { const k = `${q.section}|${q.qtype}`; agg[k] = agg[k] || { easy: 0, medium: 0, hard: 0, '700+': 0 }; agg[k][q.difficulty]++; });
   main.querySelector('.bank').innerHTML = `<table class="list"><thead><tr><th>Section</th><th>Type</th><th>Easy</th><th>Medium</th><th>Hard</th><th>700+</th></tr></thead><tbody>
@@ -195,10 +196,15 @@ async function viewPractice() {
     const section = fd.get('section'); const types = fd.getAll('type'); const diffs = fd.getAll('diff');
     const count = Number(fd.get('count')); const sub = (fd.get('sub') || '').trim().toLowerCase();
     if (!types.length || !diffs.length) { flash(main, 'Pick at least one type and one difficulty.', 'err'); return; }
-    let pool = await must(sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).in('qtype', types).in('difficulty', diffs));
+    const src = fd.get('src');
+    let pool = await fetchAll(() => {
+      let q = sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).in('qtype', types).in('difficulty', diffs);
+      if (src === 'mine') q = q.eq('owner', session.user.id); else if (src === 'bank') q = q.is('owner', null);
+      return q.order('id');
+    });
     if (sub) pool = pool.filter(q => (q.subtopic || '').toLowerCase().includes(sub) || (q.tags || []).some(t => t.toLowerCase().includes(sub)));
     pool = unseenOnly(pool, await seenSoFar());
-    if (!pool.length) { flash(main, 'No unseen questions match. Loosen the filters, or ask Claude for a new batch.', 'err'); return; }
+    if (!pool.length) { flash(main, 'No unseen questions match. Loosen the filters, add your own under My questions, or ask Claude for a new batch.', 'err'); return; }
     // shuffle, then keep passage-based questions together
     pool.sort(() => Math.random() - 0.5);
     const picked = pool.slice(0, count);
@@ -461,6 +467,97 @@ async function viewProfile() {
   });
 }
 
+// ---------- my questions (private to this account) ----------
+const BAND = { easy: '505-555', medium: '605-645', hard: '645-675', '700+': '705-755' };
+// Plain text in, safe HTML out: blank lines start a new paragraph, single line breaks stay.
+const paras = t => String(t || '').trim().split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
+const toHtml = t => paras(t).map(p => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+
+async function viewMine() {
+  const main = shell('mine', '<div class="loadingtxt">Loading…</div>');
+  const uid = session.user.id;
+  const [mine, myStims] = await Promise.all([
+    fetchAll(() => sb.from('questions').select('id,section,qtype,subtopic,difficulty,stem,stimulus_id,created_at').eq('owner', uid).order('id', { ascending: false })),
+    must(sb.from('stimuli').select('id,title').eq('owner', uid).eq('kind', 'passage').order('id', { ascending: false }))
+  ]);
+  main.innerHTML = `<h1>My questions</h1>
+  <p class="muted">Questions you add here are private to your account: no other account can see them. They are used in your custom sets (Practice), and the no-repeat rule applies to them too. Supported types: Problem Solving, Data Sufficiency, Critical Reasoning and Reading Comprehension.</p>
+  <div class="card"><h2>Add a question</h2><form class="addq">
+    <div class="row wrap"><label>Type<select name="qtype"><option value="PS">Quant · Problem Solving</option><option value="DS">Data Insights · Data Sufficiency</option><option value="CR">Verbal · Critical Reasoning</option><option value="RC">Verbal · Reading Comprehension</option></select></label>
+      <label>Difficulty<select name="difficulty">${Object.entries(BAND).map(([d, b]) => `<option value="${d}" ${d === 'hard' ? 'selected' : ''}>${d} (${b})</option>`).join('')}</select></label>
+      <label class="grow">Sub-topic<input name="subtopic" placeholder="e.g. Weaken, Remainders, Inference" maxlength="80"></label>
+      <label class="grow">Source note (optional)<input name="srcnote" placeholder="e.g. OG 2025 Q123" maxlength="80"></label></div>
+    <div class="rc-only" hidden><div class="row wrap"><label class="grow">Passage<select name="stim"><option value="new">New passage…</option>${myStims.map(s => `<option value="${s.id}">${esc(s.title)}</option>`).join('')}</select></label></div>
+      <div class="new-passage"><label class="grow">Passage title<input name="ptitle" maxlength="120"></label>
+      <label class="grow">Passage text (leave a blank line between paragraphs)<textarea name="ptext" rows="8"></textarea></label></div></div>
+    <label class="grow"><span class="stem-lbl">Question</span><textarea name="stem" rows="4" required></textarea></label>
+    <div class="ds-only" hidden><label class="grow">Statement (1)<input name="s1"></label><label class="grow">Statement (2)<input name="s2"></label></div>
+    <div class="mc-only">${LETTERS.slice(0, 5).map((L, i) => `<label class="grow">Choice ${L}<input name="c${i}"></label>`).join('')}</div>
+    <div class="row wrap"><label>Correct answer<select name="ans">${LETTERS.slice(0, 5).map((L, i) => `<option value="${i}">${L}</option>`).join('')}</select></label></div>
+    <label class="grow">Explanation (optional)<textarea name="expl" rows="4"></textarea></label>
+    <button class="btn primary" type="submit">Save question</button>
+  </form></div>
+  <div class="card"><h2>Saved (${mine.length})</h2>${mine.length ? `<table class="list"><thead><tr><th>#</th><th>Type</th><th>Sub-topic</th><th>Difficulty</th><th>Question</th><th></th></tr></thead><tbody>
+    ${mine.map(q => `<tr><td><a href="#/q/${q.id}">${q.id}</a></td><td>${q.qtype}</td><td>${esc(q.subtopic || '')}</td><td>${q.difficulty}</td><td>${esc(stripTags(q.stem).slice(0, 90))}</td><td><button class="link del" data-id="${q.id}" type="button">Remove</button></td></tr>`).join('')}</tbody></table>`
+    : '<p class="muted">None yet.</p>'}</div>`;
+
+  const f = main.querySelector('.addq');
+  const sync = () => {
+    const t = f.qtype.value;
+    main.querySelector('.rc-only').hidden = t !== 'RC';
+    main.querySelector('.new-passage').hidden = t !== 'RC' || f.stim.value !== 'new';
+    main.querySelector('.ds-only').hidden = t !== 'DS';
+    main.querySelector('.mc-only').hidden = t === 'DS';
+    main.querySelector('.stem-lbl').textContent = t === 'DS' ? 'Question (without the statements)' : 'Question';
+  };
+  f.qtype.addEventListener('change', sync); f.stim.addEventListener('change', sync); sync();
+
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    const t = f.qtype.value;
+    const section = t === 'PS' ? 'quant' : t === 'DS' ? 'di' : 'verbal';
+    let stem = toHtml(f.stem.value);
+    let choices = null;
+    if (t === 'DS') {
+      if (!f.s1.value.trim() || !f.s2.value.trim()) { flash(main, 'Enter both statements.', 'err'); return; }
+      stem += `<p>(1) ${esc(f.s1.value.trim())}<br>(2) ${esc(f.s2.value.trim())}</p>`;
+    } else {
+      choices = [0, 1, 2, 3, 4].map(i => f[`c${i}`].value.trim());
+      if (choices.some(c => !c)) { flash(main, 'Fill in all five answer choices.', 'err'); return; }
+      choices = choices.map(esc);
+    }
+    try {
+      let stimulus_id = null;
+      if (t === 'RC') {
+        if (f.stim.value === 'new') {
+          if (!f.ptitle.value.trim() || !paras(f.ptext.value).length) { flash(main, 'Enter the passage title and text.', 'err'); return; }
+          const s = await must(sb.from('stimuli').insert({ kind: 'passage', title: f.ptitle.value.trim(), content: { paragraphs: paras(f.ptext.value).map(p => esc(p).replace(/\n/g, ' ')) }, owner: uid }).select('id').single());
+          stimulus_id = s.id;
+        } else stimulus_id = Number(f.stim.value);
+      }
+      const d = f.difficulty.value;
+      const note = f.srcnote.value.trim();
+      await must(sb.from('questions').insert({
+        section, qtype: t, subtopic: f.subtopic.value.trim() || null, difficulty: d, level_band: BAND[d], stimulus_id,
+        stem, choices, answer: { choice: Number(f.ans.value) }, explanation: toHtml(f.expl.value) || null,
+        tags: note ? ['mine', note] : ['mine'], source: 'user', batch: 'user', owner: uid
+      }));
+      sessionStorage.setItem('note', 'Question saved.');
+      viewMine();
+    } catch (err) {
+      flash(main, /duplicate key/.test(err.message) ? 'You have already saved this question.' : err.message, 'err');
+    }
+  });
+
+  main.querySelectorAll('.del').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('Remove this question? It will no longer appear in new sets. Past results that used it are kept.')) return;
+    await must(sb.from('questions').update({ active: false }).eq('id', b.dataset.id).eq('owner', uid));
+    viewMine();
+  }));
+  const note = sessionStorage.getItem('note');
+  if (note) { sessionStorage.removeItem('note'); flash(main, note); }
+}
+
 // ---------- router ----------
 async function route() {
   const { data } = await sb.auth.getSession();
@@ -468,7 +565,7 @@ async function route() {
   const hash = location.hash.replace(/^#\/?/, '') || 'today';
   if (!session) { viewLogin(); return; }
   const [name, arg] = hash.split('/');
-  const views = { practice: viewPractice, set: viewSet, result: viewResult, errors: viewErrors, analytics: viewAnalytics, profile: viewProfile, q: viewQuestion };
+  const views = { practice: viewPractice, set: viewSet, result: viewResult, errors: viewErrors, analytics: viewAnalytics, profile: viewProfile, q: viewQuestion, mine: viewMine };
   try {
     if (!profile || profile.id !== session.user.id) {
       profile = await must(sb.from('profiles').select('*').eq('id', session.user.id).single());

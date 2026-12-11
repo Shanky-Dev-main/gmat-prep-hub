@@ -67,6 +67,7 @@ export function startExam(root, opts) {
   </div>`;
 
   const $ = s => root.querySelector(s);
+  const examEl = $('.exam');
   const body = $('.ex-body');
   const calc = section === 'di' ? createCalculator($('.calc-host')) : null;
 
@@ -104,6 +105,8 @@ export function startExam(root, opts) {
   }
 
   function tick() {
+    // The exam screen was left (back button or a link): stop the clock instead of ticking on a removed page.
+    if (!examEl.isConnected) { clearInterval(st.timer); return; }
     if (st.finished || st.paused) return;
     st.remaining -= 1;
     if (!st.warned && st.remaining <= 300 && st.remaining > 0 && timeLimitSec > 600) {
