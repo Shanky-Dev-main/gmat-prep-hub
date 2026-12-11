@@ -44,6 +44,31 @@ function flash(main, msg, kind = 'ok') {
   main.prepend(d); setTimeout(() => d.remove(), 3500);
 }
 
+// Reads every row of a query, 1,000 at a time (the API returns at most 1,000 rows per request).
+async function fetchAll(build) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const rows = await must(build().range(from, from + 999));
+    out.push(...rows);
+    if (rows.length < 1000) return out;
+  }
+}
+
+// What this account has already been shown in any test: question ids, and the passages or
+// data sets (stimuli) those questions belonged to.
+async function seenSoFar() {
+  const rows = await fetchAll(() => sb.from('responses').select('question_id,correct,question:questions(stimulus_id)').order('id'));
+  return {
+    ids: new Set(rows.map(r => r.question_id)),
+    stims: new Set(rows.map(r => r.question?.stimulus_id).filter(Boolean))
+  };
+}
+
+// No repeats: drop any question already seen, and any question whose passage or data set was already shown.
+function unseenOnly(qs, seen) {
+  return qs.filter(q => !seen.ids.has(q.id) && !(q.stimulus_id && seen.stims.has(q.stimulus_id)));
+}
+
 async function loadQuestions(ids) {
   if (!ids.length) return [];
   const qs = await must(sb.from('questions').select('*').in('id', ids));
@@ -85,18 +110,30 @@ function viewLogin() {
 async function viewToday() {
   const main = shell('today', '<div class="loadingtxt">Loading…</div>');
   const uid = session.user.id;
-  const [sets, attempts, due, mocks, recent] = await Promise.all([
+  const [sets, attempts, due, mocks, recent, seen, bankQs] = await Promise.all([
     must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at').eq('created_by', 'claude').order('created_at', { ascending: false })),
     must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at').order('finished_at', { ascending: false }).limit(200)),
     must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
     must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
-    must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6)))
+    must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6))),
+    seenSoFar(),
+    fetchAll(() => sb.from('questions').select('id,stimulus_id').order('id'))
   ]);
+  const qById = Object.fromEntries(bankQs.map(q => [q.id, q]));
+  const freshCount = s => unseenOnly(s.question_ids.map(id => qById[id]).filter(Boolean), seen).length;
   const doneSets = new Set(attempts.map(a => a.set_id));
+  const lastAttempt = Object.fromEntries([...attempts].reverse().map(a => [a.set_id, a.id]));
   const daysLeft = profile.test_date ? Math.ceil((new Date(profile.test_date) - new Date(today())) / 864e5) : null;
   const weekCorrect = recent.filter(r => r.correct).length;
   const assigned = sets.filter(s => s.for_user === uid || s.for_user === null);
-  const pending = assigned.filter(s => !doneSets.has(s.id));
+  const pending = assigned.filter(s => freshCount(s) > 0);
+  const setAction = s => {
+    const fresh = freshCount(s), total = s.question_ids.length;
+    const res = doneSets.has(s.id) ? `<a href="#/result/${lastAttempt[s.id]}">Result</a>` : '';
+    if (!fresh) return res || '<span class="muted">Already seen in other sets</span>';
+    const start = `<a class="btn primary small" href="#/set/${s.id}">${fresh < total ? `Start (${fresh} new)` : 'Start'}</a>`;
+    return res ? `${res} · ${start}` : start;
+  };
   const latestMock = mocks[0];
 
   main.innerHTML = `
@@ -111,10 +148,11 @@ async function viewToday() {
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
   <div class="card"><h2>Sets for you <span class="muted">(${pending.length} to do)</span></h2>
     ${assigned.length ? `<table class="list"><thead><tr><th>Set</th><th>Section</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
-      ${assigned.map(s => `<tr class="${doneSets.has(s.id) ? 'done' : ''}"><td><b>${esc(s.name)}</b><div class="muted">${esc(s.description || '')}</div></td>
+      ${assigned.map(s => `<tr class="${freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name)}</b><div class="muted">${esc(s.description || '')}</div></td>
         <td>${SEC_LABEL[s.section] || 'Mixed'}</td><td>${s.question_ids.length}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td>
-        <td>${doneSets.has(s.id) ? `<a href="#/result/${attempts.find(a => a.set_id === s.id).id}">Result</a> · <a href="#/set/${s.id}">Retake</a>` : `<a class="btn primary small" href="#/set/${s.id}">Start</a>`}</td></tr>`).join('')}
-    </tbody></table>` : '<p class="muted">No sets yet.</p>'}
+        <td class="nowrap">${setAction(s)}</td></tr>`).join('')}
+    </tbody></table>
+    <p class="muted">You never see the same question twice. If a set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
   </div>
   <div class="card"><h2>Recent attempts</h2>
     ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a></td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
@@ -126,11 +164,10 @@ async function viewPractice() {
   <div class="card"><form class="builder">
     <div class="row"><label>Section<select name="section">${Object.entries(SEC_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
       <label>Questions<input name="count" type="number" min="1" max="40" value="10"></label>
-      <label>Minutes per question<input name="pace" type="number" step="0.05" min="0.5" max="6" value=""></label></div>
+      <label>Minutes per question<input name="pace" type="number" step="0.01" min="0.5" max="6" value=""></label></div>
     <div class="row types"></div>
     <div class="row"><span class="lbl">Difficulty</span>${['easy', 'medium', 'hard', '700+'].map(d => `<label class="chk"><input type="checkbox" name="diff" value="${d}" ${d !== 'easy' ? 'checked' : ''}> ${d}</label>`).join('')}</div>
-    <div class="row"><label class="chk"><input type="checkbox" name="unseen" checked> Only questions I haven't seen</label>
-      <label class="chk"><input type="checkbox" name="wrong"> Only questions I got wrong before</label></div>
+    <p class="muted">Sets only use questions you haven't seen before. To revisit a missed question, open it from your error log.</p>
     <div class="row"><label class="grow">Sub-topic contains (optional)<input name="sub" placeholder="e.g. weaken, inference, remainders"></label></div>
     <button class="btn primary" type="submit">Build and start</button> <span class="avail muted"></span>
   </form></div>
@@ -160,14 +197,8 @@ async function viewPractice() {
     if (!types.length || !diffs.length) { flash(main, 'Pick at least one type and one difficulty.', 'err'); return; }
     let pool = await must(sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).in('qtype', types).in('difficulty', diffs));
     if (sub) pool = pool.filter(q => (q.subtopic || '').toLowerCase().includes(sub) || (q.tags || []).some(t => t.toLowerCase().includes(sub)));
-    if (fd.get('unseen') || fd.get('wrong')) {
-      const seen = await must(sb.from('responses').select('question_id,correct'));
-      const seenIds = new Set(seen.map(r => r.question_id));
-      const wrongIds = new Set(seen.filter(r => !r.correct).map(r => r.question_id));
-      if (fd.get('wrong')) pool = pool.filter(q => wrongIds.has(q.id));
-      else pool = pool.filter(q => !seenIds.has(q.id));
-    }
-    if (!pool.length) { flash(main, 'No questions match. Loosen the filters, or ask Claude for a new batch.', 'err'); return; }
+    pool = unseenOnly(pool, await seenSoFar());
+    if (!pool.length) { flash(main, 'No unseen questions match. Loosen the filters, or ask Claude for a new batch.', 'err'); return; }
     // shuffle, then keep passage-based questions together
     pool.sort(() => Math.random() - 0.5);
     const picked = pool.slice(0, count);
@@ -190,11 +221,19 @@ async function viewPractice() {
 async function viewSet(id) {
   app.innerHTML = '<div class="boot">Loading…</div>';
   const set = await must(sb.from('sets').select('*').eq('id', id).single());
-  const questions = await loadQuestions(set.question_ids);
+  const [all, seen] = await Promise.all([loadQuestions(set.question_ids), seenSoFar()]);
+  const questions = unseenOnly(all, seen);
   const section = set.section || 'mixed';
+  if (!questions.length) {
+    const main = shell('', '');
+    main.innerHTML = `<h1>${esc(set.name)}</h1><div class="card"><p>You've already seen every question in this set, so there's nothing new to attempt here.</p>
+      <p><a href="#/today">Back to Today</a> · <a href="#/practice">Build a set from unseen questions</a></p></div>`;
+    return;
+  }
+  const fullTime = set.time_limit_sec || Math.round(all.length * (SEC_PACE[section] || 120));
   startExam(app, {
     title: set.name, userName: profile.display_name || '', questions, section, setId: set.id,
-    timeLimitSec: set.time_limit_sec || Math.round(questions.length * (SEC_PACE[section] || 120)),
+    timeLimitSec: Math.round(fullTime * questions.length / all.length),
     confirmResponses: profile.focus?.confirm_responses === true,
     onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
     onExit: () => { location.hash = '#/today'; }
@@ -356,7 +395,7 @@ async function viewQuestion(id) {
 async function viewAnalytics() {
   const main = shell('analytics', '<div class="loadingtxt">Loading…</div>');
   const [resp, mocks, errs] = await Promise.all([
-    must(sb.from('responses').select('correct,time_sec,created_at,answer,confidence,question:questions(section,qtype,subtopic,difficulty,level_band)')),
+    fetchAll(() => sb.from('responses').select('correct,time_sec,created_at,answer,confidence,question:questions(section,qtype,subtopic,difficulty,level_band)').order('id')),
     must(sb.from('mock_results').select('*').order('taken_on')),
     must(sb.from('error_log').select('section,qtype,subtopic,reason,source'))
   ]);

@@ -369,9 +369,9 @@ export function startExam(root, opts) {
   $('.ex-resume').addEventListener('click', () => setPaused(false));
   $('.ex-end').addEventListener('click', async () => {
     if (st.phase === 'intro') { onExit && onExit(); return; }
-    const choice = await modal('End Exam', 'End now and save what you have answered so far? Unanswered questions count as wrong.', [{ label: 'Save and end', value: 'save' }, { label: 'Discard', value: 'discard' }, { label: 'Cancel', value: null }]);
+    // Always saved: questions you've seen count as seen, so they never come up again.
+    const choice = await modal('End Exam', 'End now and save what you have answered so far? Unanswered questions count as wrong, and every question in this set counts as seen.', [{ label: 'Save and end', value: 'save' }, { label: 'Cancel', value: null }]);
     if (choice === 'save') { if (inQ()) leaveQuestion(); finish(); }
-    if (choice === 'discard') { clearInterval(st.timer); st.finished = true; onExit && onExit(); }
   });
   window.addEventListener('beforeunload', e => { if (st.phase !== 'intro' && !st.finished) { e.preventDefault(); e.returnValue = ''; } });
 
