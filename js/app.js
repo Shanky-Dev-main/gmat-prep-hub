@@ -1,0 +1,441 @@
+import { sb, must } from './db.js';
+import { startExam } from './exam.js';
+import { questionBody, wireBody, isCorrect, answerText, esc, stripTags, LETTERS } from './render.js';
+
+const app = document.getElementById('app');
+let session = null;
+let profile = null;
+
+const TYPES = {
+  quant: [['PS', 'Problem Solving']],
+  verbal: [['CR', 'Critical Reasoning'], ['RC', 'Reading Comprehension']],
+  di: [['DS', 'Data Sufficiency'], ['MSR', 'Multi-Source Reasoning'], ['TA', 'Table Analysis'], ['GI', 'Graphics Interpretation'], ['TPA', 'Two-Part Analysis']]
+};
+const SEC_LABEL = { quant: 'Quant', verbal: 'Verbal', di: 'Data Insights' };
+const SEC_PACE = { quant: 45 * 60 / 21, verbal: 45 * 60 / 23, di: 45 * 60 / 20 };
+const REVIEW_GAPS = [1, 3, 7, 14, 30];
+const REASONS = [['concept', 'Concept gap'], ['careless', 'Careless'], ['timing', 'Timing'], ['misread', 'Misread'], ['guess', 'Guessed'], ['other', 'Other']];
+
+// ---------- helpers ----------
+const fmtSec = s => { s = Math.round(s || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const pct = (a, b) => b ? Math.round(100 * a / b) : 0;
+const today = () => new Date().toISOString().slice(0, 10);
+const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+const levelTag = q => q.level_band ? `<span class="lvl">${esc(q.level_band)} level</span>` : esc(q.difficulty || '');
+
+function shell(active, inner) {
+  const nav = [['today', 'Today'], ['practice', 'Practice'], ['errors', 'Error Log'], ['analytics', 'Analytics'], ['profile', 'Profile']];
+  app.innerHTML = `<div class="hub">
+    <header class="hub-head"><div class="brand">GMAT Prep Hub</div>
+      <nav>${nav.map(([k, l]) => `<a href="#/${k}" class="${active === k ? 'active' : ''}">${l}</a>`).join('')}</nav>
+      <div class="who">${esc(profile?.display_name || '')} <button class="link signout" type="button">Sign out</button></div></header>
+    <main class="hub-main">${inner}</main></div>`;
+  app.querySelector('.signout').addEventListener('click', async () => { await sb.auth.signOut(); location.hash = '#/login'; });
+  return app.querySelector('.hub-main');
+}
+
+function bar(value, max = 100, cls = '') {
+  return `<div class="bar ${cls}"><span style="width:${Math.min(100, max ? 100 * value / max : 0)}%"></span></div>`;
+}
+
+function flash(main, msg, kind = 'ok') {
+  const d = document.createElement('div');
+  d.className = `flash ${kind}`; d.textContent = msg;
+  main.prepend(d); setTimeout(() => d.remove(), 3500);
+}
+
+async function loadQuestions(ids) {
+  if (!ids.length) return [];
+  const qs = await must(sb.from('questions').select('*').in('id', ids));
+  const stimIds = [...new Set(qs.map(q => q.stimulus_id).filter(Boolean))];
+  const stims = stimIds.length ? await must(sb.from('stimuli').select('*').in('id', stimIds)) : [];
+  const byId = Object.fromEntries(stims.map(s => [s.id, s]));
+  const qById = Object.fromEntries(qs.map(q => [q.id, { ...q, stim: q.stimulus_id ? byId[q.stimulus_id] : null }]));
+  return ids.map(id => qById[id]).filter(Boolean);
+}
+
+// ---------- views ----------
+function viewLogin() {
+  app.innerHTML = `<div class="login"><div class="login-card">
+    <h1>GMAT Prep Hub</h1>
+    <div class="tabs"><button class="tab active" data-m="in" type="button">Sign in</button><button class="tab" data-m="up" type="button">Create account</button></div>
+    <form class="login-form">
+      <label class="name-row" hidden>Your name<input name="name" autocomplete="name"></label>
+      <label>Email<input name="email" type="email" required autocomplete="email"></label>
+      <label>Password<input name="password" type="password" required minlength="8" autocomplete="current-password"></label>
+      <button class="btn primary" type="submit">Sign in</button>
+      <p class="msg"></p>
+    </form></div></div>`;
+  let mode = 'in';
+  const form = app.querySelector('.login-form');
+  app.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+    mode = t.dataset.m;
+    app.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === t));
+    form.querySelector('.name-row').hidden = mode !== 'up';
+    form.querySelector('button[type=submit]').textContent = mode === 'up' ? 'Create account' : 'Sign in';
+  }));
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(form); const msg = form.querySelector('.msg');
+    msg.textContent = 'Working…';
+    if (mode === 'up') {
+      const { data, error } = await sb.auth.signUp({ email: fd.get('email'), password: fd.get('password'), options: { data: { display_name: fd.get('name') }, emailRedirectTo: location.origin } });
+      if (error) { msg.textContent = error.message; return; }
+      msg.textContent = data.session ? 'Account created.' : 'Account created. Check your email to confirm it, then sign in.';
+      if (data.session) route();
+    } else {
+      const { error } = await sb.auth.signInWithPassword({ email: fd.get('email'), password: fd.get('password') });
+      if (error) { msg.textContent = error.message; return; }
+      location.hash = '#/today'; route();
+    }
+  });
+}
+
+async function viewToday() {
+  const main = shell('today', '<div class="loadingtxt">Loading…</div>');
+  const uid = session.user.id;
+  const [sets, attempts, due, mocks, recent] = await Promise.all([
+    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at').eq('created_by', 'claude').order('created_at', { ascending: false })),
+    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at').order('finished_at', { ascending: false }).limit(200)),
+    must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
+    must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
+    must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6)))
+  ]);
+  const doneSets = new Set(attempts.map(a => a.set_id));
+  const daysLeft = profile.test_date ? Math.ceil((new Date(profile.test_date) - new Date(today())) / 864e5) : null;
+  const weekCorrect = recent.filter(r => r.correct).length;
+  const assigned = sets.filter(s => s.for_user === uid || s.for_user === null);
+  const pending = assigned.filter(s => !doneSets.has(s.id));
+  const latestMock = mocks[0];
+
+  main.innerHTML = `
+  <h1>Hi ${esc(profile.display_name || '')}</h1>
+  <div class="cards">
+    <div class="card stat"><div class="k">Target</div><div class="v">${profile.target_score ?? '—'}</div></div>
+    <div class="card stat"><div class="k">Days to test</div><div class="v">${daysLeft ?? '—'}</div><div class="s">${profile.test_date ? esc(profile.test_date) : '<a href="#/profile">Set date</a>'}</div></div>
+    <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} V${latestMock.verbal} DI${latestMock.di}` : ''}</div></div>
+    <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length} Qs</div><div class="s">${pct(weekCorrect, recent.length)}% correct</div></div>
+    <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
+  </div>
+  ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
+  <div class="card"><h2>Sets for you <span class="muted">(${pending.length} to do)</span></h2>
+    ${assigned.length ? `<table class="list"><thead><tr><th>Set</th><th>Section</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
+      ${assigned.map(s => `<tr class="${doneSets.has(s.id) ? 'done' : ''}"><td><b>${esc(s.name)}</b><div class="muted">${esc(s.description || '')}</div></td>
+        <td>${SEC_LABEL[s.section] || 'Mixed'}</td><td>${s.question_ids.length}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td>
+        <td>${doneSets.has(s.id) ? `<a href="#/result/${attempts.find(a => a.set_id === s.id).id}">Result</a> · <a href="#/set/${s.id}">Retake</a>` : `<a class="btn primary small" href="#/set/${s.id}">Start</a>`}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="muted">No sets yet.</p>'}
+  </div>
+  <div class="card"><h2>Recent attempts</h2>
+    ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a></td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
+  </div>`;
+}
+
+async function viewPractice() {
+  const main = shell('practice', `<h1>Build a custom set</h1>
+  <div class="card"><form class="builder">
+    <div class="row"><label>Section<select name="section">${Object.entries(SEC_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+      <label>Questions<input name="count" type="number" min="1" max="40" value="10"></label>
+      <label>Minutes per question<input name="pace" type="number" step="0.05" min="0.5" max="6" value=""></label></div>
+    <div class="row types"></div>
+    <div class="row"><span class="lbl">Difficulty</span>${['easy', 'medium', 'hard', '700+'].map(d => `<label class="chk"><input type="checkbox" name="diff" value="${d}" ${d !== 'easy' ? 'checked' : ''}> ${d}</label>`).join('')}</div>
+    <div class="row"><label class="chk"><input type="checkbox" name="unseen" checked> Only questions I haven't seen</label>
+      <label class="chk"><input type="checkbox" name="wrong"> Only questions I got wrong before</label></div>
+    <div class="row"><label class="grow">Sub-topic contains (optional)<input name="sub" placeholder="e.g. weaken, inference, remainders"></label></div>
+    <button class="btn primary" type="submit">Build and start</button> <span class="avail muted"></span>
+  </form></div>
+  <div class="card"><h2>Question bank</h2><div class="bank">Loading…</div></div>`);
+  const form = main.querySelector('.builder');
+  const typesRow = form.querySelector('.types');
+  const paceIn = form.querySelector('[name=pace]');
+  const drawTypes = () => {
+    const sec = form.section.value;
+    typesRow.innerHTML = `<span class="lbl">Types</span>` + TYPES[sec].map(([k, l]) => `<label class="chk"><input type="checkbox" name="type" value="${k}" checked> ${l}</label>`).join('');
+    paceIn.value = (SEC_PACE[sec] / 60).toFixed(2);
+  };
+  form.section.addEventListener('change', drawTypes); drawTypes();
+
+  const bankRows = await must(sb.from('questions').select('section,qtype,difficulty'));
+  const agg = {};
+  bankRows.forEach(q => { const k = `${q.section}|${q.qtype}`; agg[k] = agg[k] || { easy: 0, medium: 0, hard: 0, '700+': 0 }; agg[k][q.difficulty]++; });
+  main.querySelector('.bank').innerHTML = `<table class="list"><thead><tr><th>Section</th><th>Type</th><th>Easy</th><th>Medium</th><th>Hard</th><th>700+</th></tr></thead><tbody>
+    ${Object.entries(agg).sort().map(([k, v]) => { const [s, t] = k.split('|'); return `<tr><td>${SEC_LABEL[s]}</td><td>${t}</td><td>${v.easy}</td><td>${v.medium}</td><td>${v.hard}</td><td>${v['700+']}</td></tr>`; }).join('')}
+    </tbody></table><p class="muted">${bankRows.length} questions in the bank.</p>`;
+
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const section = fd.get('section'); const types = fd.getAll('type'); const diffs = fd.getAll('diff');
+    const count = Number(fd.get('count')); const sub = (fd.get('sub') || '').trim().toLowerCase();
+    if (!types.length || !diffs.length) { flash(main, 'Pick at least one type and one difficulty.', 'err'); return; }
+    let pool = await must(sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).in('qtype', types).in('difficulty', diffs));
+    if (sub) pool = pool.filter(q => (q.subtopic || '').toLowerCase().includes(sub) || (q.tags || []).some(t => t.toLowerCase().includes(sub)));
+    if (fd.get('unseen') || fd.get('wrong')) {
+      const seen = await must(sb.from('responses').select('question_id,correct'));
+      const seenIds = new Set(seen.map(r => r.question_id));
+      const wrongIds = new Set(seen.filter(r => !r.correct).map(r => r.question_id));
+      if (fd.get('wrong')) pool = pool.filter(q => wrongIds.has(q.id));
+      else pool = pool.filter(q => !seenIds.has(q.id));
+    }
+    if (!pool.length) { flash(main, 'No questions match. Loosen the filters, or ask Claude for a new batch.', 'err'); return; }
+    // shuffle, then keep passage-based questions together
+    pool.sort(() => Math.random() - 0.5);
+    const picked = pool.slice(0, count);
+    const order = [];
+    const seenStim = new Set();
+    picked.forEach(q => {
+      if (!q.stimulus_id) { order.push(q.id); return; }
+      if (seenStim.has(q.stimulus_id)) return;
+      seenStim.add(q.stimulus_id);
+      picked.filter(p => p.stimulus_id === q.stimulus_id).forEach(p => order.push(p.id));
+    });
+    const pace = Number(fd.get('pace')) || SEC_PACE[section] / 60;
+    const name = `Custom ${SEC_LABEL[section]}: ${types.join('/')} · ${diffs.join('/')}${sub ? ' · ' + sub : ''}`;
+    const set = await must(sb.from('sets').insert({ name, section, question_ids: order, time_limit_sec: Math.round(order.length * pace * 60), for_user: session.user.id, created_by: 'user' }).select('id').single());
+    if (order.length < count) sessionStorage.setItem('note', `Only ${order.length} matching questions were available.`);
+    location.hash = `#/set/${set.id}`;
+  });
+}
+
+async function viewSet(id) {
+  app.innerHTML = '<div class="boot">Loading…</div>';
+  const set = await must(sb.from('sets').select('*').eq('id', id).single());
+  const questions = await loadQuestions(set.question_ids);
+  const section = set.section || 'mixed';
+  startExam(app, {
+    title: set.name, userName: profile.display_name || '', questions, section, setId: set.id,
+    timeLimitSec: set.time_limit_sec || Math.round(questions.length * (SEC_PACE[section] || 120)),
+    confirmResponses: profile.focus?.confirm_responses === true,
+    onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
+    onExit: () => { location.hash = '#/today'; }
+  });
+}
+
+async function viewResult(id) {
+  const main = shell('', '<div class="loadingtxt">Loading…</div>');
+  const att = await must(sb.from('attempts').select('*').eq('id', id).single());
+  const resp = await must(sb.from('responses').select('*').eq('attempt_id', id).order('position'));
+  const qs = await loadQuestions(resp.map(r => r.question_id));
+  const logged = await must(sb.from('error_log').select('question_id').in('question_id', resp.map(r => r.question_id)));
+  const loggedIds = new Set(logged.map(l => l.question_id));
+  const byType = {};
+  resp.forEach((r, i) => { const t = qs[i].qtype; byType[t] = byType[t] || [0, 0, 0]; byType[t][0]++; byType[t][1] += r.correct ? 1 : 0; byType[t][2] += Number(r.time_sec); });
+  const avgC = resp.filter(r => r.correct), avgW = resp.filter(r => !r.correct);
+  const mean = arr => arr.length ? arr.reduce((a, r) => a + Number(r.time_sec), 0) / arr.length : 0;
+  const note = sessionStorage.getItem('note'); sessionStorage.removeItem('note');
+
+  main.innerHTML = `${note ? `<div class="flash warn">${esc(note)}</div>` : ''}
+  <h1>${esc(att.title)}</h1>
+  <div class="cards">
+    <div class="card stat"><div class="k">Score</div><div class="v">${att.correct}/${att.total}</div><div class="s">${pct(att.correct, att.total)}%</div></div>
+    <div class="card stat"><div class="k">Time used</div><div class="v">${fmtSec(att.total_time_sec)}</div><div class="s">avg ${fmtSec(att.total_time_sec / Math.max(1, att.total))} per question</div></div>
+    <div class="card stat"><div class="k">Avg time, correct</div><div class="v">${fmtSec(mean(avgC))}</div></div>
+    <div class="card stat ${mean(avgW) > mean(avgC) * 1.3 ? 'warn' : ''}"><div class="k">Avg time, wrong</div><div class="v">${fmtSec(mean(avgW))}</div></div>
+    <div class="card stat"><div class="k">Edits used</div><div class="v">${att.edits_used}/3</div></div>
+  </div>
+  <div class="card"><h2>By question type</h2><table class="list"><tbody>${Object.entries(byType).map(([t, [n, c, s]]) => `<tr><td>${t}</td><td>${c}/${n}</td><td style="width:40%">${bar(c, n)}</td><td>${fmtSec(s / n)} avg</td></tr>`).join('')}</tbody></table></div>
+  <div class="card"><h2>Question by question</h2>
+  <table class="list qtable"><thead><tr><th>#</th><th>Result</th><th>Time</th><th>Type</th><th>Sub-topic</th><th>Level</th><th>Confidence</th><th>Yours</th><th>Correct</th><th></th></tr></thead><tbody>
+  ${resp.map((r, i) => { const q = qs[i]; const slow = Number(r.time_sec) > (SEC_PACE[q.section] || 120) * 1.6; const conf = r.confidence || ''; const confFlag = (conf === 'high' && !r.correct) ? 'slow' : ''; return `<tr class="${r.correct ? 'ok' : 'bad'}">
+    <td>${r.position}${r.bookmarked ? ' <span class="bm-on">&#9873;</span>' : ''}</td><td>${r.answer ? (r.correct ? 'Correct' : 'Incorrect') : 'Not answered'}${r.changed ? ' (edited)' : ''}</td>
+    <td class="${slow ? 'slow' : ''}">${fmtSec(r.time_sec)}</td><td>${q.qtype}</td><td>${esc(q.subtopic || '')}</td><td>${levelTag(q)}</td>
+    <td class="${confFlag}">${conf ? conf[0].toUpperCase() + conf.slice(1) : '—'}</td>
+    <td>${esc(answerText(q, r.answer))}</td><td>${esc(answerText(q, q.answer))}</td>
+    <td><button class="link toggle" data-i="${i}" type="button">Review</button></td></tr>
+    <tr class="detail" data-d="${i}" hidden><td colspan="10"><div class="detail-q"></div>
+      <p class="lvl-line">Question level: ${levelTag(q)}</p>
+      ${r.notes ? `<div class="mynotes"><b>Your notes:</b> ${esc(r.notes)}</div>` : ''}
+      <div class="expl"><h3>Explanation</h3>${q.explanation || '<p class="muted">No explanation yet.</p>'}</div>
+      <div class="log-row">${loggedIds.has(q.id) ? '<span class="muted">In your error log.</span>' : `
+        Add to error log: <select class="reason">${REASONS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+        <input class="lnote" placeholder="What to remember (optional)"> <button class="btn small addlog" data-i="${i}" type="button">Add</button>`}
+        <button class="link flagq" data-i="${i}" type="button">Report a problem with this question</button></div></td></tr>`; }).join('')}
+  </tbody></table></div>`;
+
+  main.querySelectorAll('.toggle').forEach(b => b.addEventListener('click', () => {
+    const i = Number(b.dataset.i); const row = main.querySelector(`tr[data-d="${i}"]`);
+    row.hidden = !row.hidden;
+    const box = row.querySelector('.detail-q');
+    if (!row.hidden && !box.innerHTML) {
+      box.innerHTML = `<div class="exam-preview">${questionBody(qs[i], qs[i].stim, resp[i].answer)}</div>`;
+      wireBody(box); box.querySelectorAll('input,select.gi-select').forEach(el => { el.disabled = true; });
+      markCorrect(box, qs[i]);
+    }
+  }));
+  main.querySelectorAll('.addlog').forEach(b => b.addEventListener('click', async () => {
+    const i = Number(b.dataset.i); const q = qs[i]; const r = resp[i]; const wrap = b.closest('.log-row');
+    const { error } = await sb.from('error_log').insert({
+      question_id: q.id, source: 'app', section: q.section, qtype: q.qtype, subtopic: q.subtopic, difficulty: q.difficulty,
+      result: r.correct ? 'slow' : 'wrong', reason: wrap.querySelector('.reason').value, time_sec: r.time_sec,
+      notes: wrap.querySelector('.lnote').value || null, next_review: addDays(today(), 1)
+    });
+    if (error) { flash(main, error.message, 'err'); return; }
+    wrap.innerHTML = '<span class="muted">Added to your error log.</span>';
+  }));
+  main.querySelectorAll('.flagq').forEach(b => b.addEventListener('click', async () => {
+    const note = prompt('What looks wrong with this question?');
+    if (note === null) return;
+    const { error } = await sb.from('question_flags').insert({ question_id: qs[Number(b.dataset.i)].id, note });
+    flash(main, error ? error.message : 'Reported. Claude will check it.', error ? 'err' : 'ok');
+  }));
+}
+
+function markCorrect(box, q) {
+  const a = q.answer;
+  if (a.choice !== undefined) box.querySelectorAll('.choice')[a.choice]?.classList.add('is-correct');
+  if (a.rows) a.rows.forEach((c, r) => box.querySelector(`input[name="row${r}"][value="${c}"]`)?.closest('td').classList.add('is-correct'));
+  if (a.cols) a.cols.forEach((r, c) => box.querySelector(`input[name="col${c}"][value="${r}"]`)?.closest('td').classList.add('is-correct'));
+}
+
+async function viewErrors() {
+  const main = shell('errors', '<div class="loadingtxt">Loading…</div>');
+  const rows = await must(sb.from('error_log').select('*').order('next_review'));
+  const open = rows.filter(r => !r.resolved);
+  const due = open.filter(r => r.next_review <= today());
+  const reasons = {}; rows.forEach(r => { reasons[r.reason || 'other'] = (reasons[r.reason || 'other'] || 0) + 1; });
+  main.innerHTML = `<h1>Error log</h1>
+  <div class="cards">
+    <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Due today</div><div class="v">${due.length}</div></div>
+    <div class="card stat"><div class="k">Open</div><div class="v">${open.length}</div></div>
+    <div class="card stat"><div class="k">Resolved</div><div class="v">${rows.length - open.length}</div></div>
+    <div class="card stat"><div class="k">Top reason</div><div class="v small">${Object.entries(reasons).sort((a, b) => b[1] - a[1])[0]?.[0] || '—'}</div></div>
+  </div>
+  <div class="card"><h2>Log a question from outside the app</h2><p class="muted">Official Guide, practice exams, GMAT Club: anything you got wrong, guessed or spent too long on.</p>
+  <form class="extlog row wrap">
+    <label>Source<select name="source"><option>OG</option><option>OG Quant Review</option><option>OG Verbal Review</option><option>OG DI Review</option><option>Official mock</option><option>GMAT Club</option><option>Other</option></select></label>
+    <label>Question ref / link<input name="ref" placeholder="e.g. OG #412 or a URL"></label>
+    <label>Section<select name="section"><option value="quant">Quant</option><option value="verbal">Verbal</option><option value="di">Data Insights</option></select></label>
+    <label>Type<select name="qtype">${['PS', 'CR', 'RC', 'DS', 'MSR', 'TA', 'GI', 'TPA'].map(t => `<option>${t}</option>`).join('')}</select></label>
+    <label>Sub-topic<input name="subtopic" placeholder="e.g. weaken, inference"></label>
+    <label>Difficulty<select name="difficulty"><option>easy</option><option selected>medium</option><option>hard</option><option>700+</option></select></label>
+    <label>Result<select name="result"><option value="wrong">Wrong</option><option value="guessed">Guessed</option><option value="slow">Right but slow</option></select></label>
+    <label>Reason<select name="reason">${REASONS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+    <label>Time (sec)<input name="time" type="number" min="0"></label>
+    <label class="grow">What to remember<input name="notes"></label>
+    <button class="btn primary" type="submit">Add</button></form></div>
+  <div class="card"><h2>Reviews</h2>
+  <div class="filters"><label class="chk"><input type="checkbox" class="showall"> Show everything, not only what's due</label></div>
+  <table class="list errs"><thead><tr><th>Due</th><th>Source</th><th>Section</th><th>Type</th><th>Sub-topic</th><th>Result</th><th>Reason</th><th>Notes</th><th></th></tr></thead><tbody></tbody></table></div>`;
+
+  const tbody = main.querySelector('.errs tbody');
+  const draw = all => {
+    const list = all ? rows : due;
+    tbody.innerHTML = list.length ? list.map(r => `<tr class="${r.resolved ? 'done' : ''}"><td>${r.next_review}</td>
+      <td>${r.question_id ? `<a href="#/q/${r.question_id}">App #${r.question_id}</a>` : esc(r.source)}${r.external_ref ? `<div class="muted">${/^https?:/.test(r.external_ref) ? `<a href="${esc(r.external_ref)}" target="_blank" rel="noopener">link</a>` : esc(r.external_ref)}</div>` : ''}</td>
+      <td>${SEC_LABEL[r.section] || ''}</td><td>${r.qtype || ''}</td><td>${esc(r.subtopic || '')}</td><td>${r.result || ''}</td><td>${r.reason || ''}</td><td>${esc(r.notes || '')}</td>
+      <td class="nowrap">${r.resolved ? 'Resolved' : `<button class="btn small rev" data-id="${r.id}" data-ok="1" type="button">Got it</button> <button class="btn small rev" data-id="${r.id}" data-ok="0" type="button">Still shaky</button> <button class="link res" data-id="${r.id}" type="button">Resolve</button>`}</td></tr>`).join('')
+      : `<tr><td colspan="9" class="muted">${all ? 'Nothing logged yet.' : 'Nothing due today.'}</td></tr>`;
+    tbody.querySelectorAll('.rev').forEach(b => b.addEventListener('click', async () => {
+      const r = rows.find(x => x.id === Number(b.dataset.id));
+      const ok = b.dataset.ok === '1';
+      const count = ok ? r.review_count + 1 : 0;
+      const resolved = ok && count >= REVIEW_GAPS.length;
+      await must(sb.from('error_log').update({ review_count: count, next_review: addDays(today(), REVIEW_GAPS[Math.min(count, REVIEW_GAPS.length - 1)]), resolved }).eq('id', r.id));
+      viewErrors();
+    }));
+    tbody.querySelectorAll('.res').forEach(b => b.addEventListener('click', async () => {
+      await must(sb.from('error_log').update({ resolved: true }).eq('id', Number(b.dataset.id))); viewErrors();
+    }));
+  };
+  main.querySelector('.showall').addEventListener('change', e => draw(e.target.checked));
+  draw(false);
+  main.querySelector('.extlog').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const { error } = await sb.from('error_log').insert({
+      source: fd.get('source'), external_ref: fd.get('ref') || null, section: fd.get('section'), qtype: fd.get('qtype'),
+      subtopic: fd.get('subtopic') || null, difficulty: fd.get('difficulty'), result: fd.get('result'), reason: fd.get('reason'),
+      time_sec: fd.get('time') ? Number(fd.get('time')) : null, notes: fd.get('notes') || null, next_review: addDays(today(), 1)
+    });
+    if (error) { flash(main, error.message, 'err'); return; }
+    viewErrors();
+  });
+}
+
+async function viewQuestion(id) {
+  const main = shell('', '<div class="loadingtxt">Loading…</div>');
+  const [q] = await loadQuestions([Number(id)]);
+  if (!q) { main.innerHTML = '<p>Question not found.</p>'; return; }
+  main.innerHTML = `<h1>Question #${q.id} <span class="muted">${q.qtype} · ${esc(q.subtopic || '')}</span> ${levelTag(q)}</h1>
+    <div class="card"><div class="exam-preview">${questionBody(q, q.stim, null)}</div>
+    <p><button class="btn reveal" type="button">Show answer and explanation</button></p><div class="expl" hidden><p><b>Answer:</b> ${esc(answerText(q, q.answer))}</p>${q.explanation || ''}</div></div>`;
+  wireBody(main);
+  main.querySelector('.reveal').addEventListener('click', () => { main.querySelector('.expl').hidden = false; markCorrect(main, q); });
+}
+
+async function viewAnalytics() {
+  const main = shell('analytics', '<div class="loadingtxt">Loading…</div>');
+  const [resp, mocks, errs] = await Promise.all([
+    must(sb.from('responses').select('correct,time_sec,created_at,answer,confidence,question:questions(section,qtype,subtopic,difficulty,level_band)')),
+    must(sb.from('mock_results').select('*').order('taken_on')),
+    must(sb.from('error_log').select('section,qtype,subtopic,reason,source'))
+  ]);
+  const group = keyFn => {
+    const g = {};
+    resp.forEach(r => { if (!r.question) return; const k = keyFn(r); g[k] = g[k] || { n: 0, c: 0, t: 0, tc: 0, tw: 0, nw: 0 }; const x = g[k]; x.n++; x.t += Number(r.time_sec); if (r.correct) { x.c++; x.tc += Number(r.time_sec); } else { x.nw++; x.tw += Number(r.time_sec); } });
+    return Object.entries(g).sort((a, b) => a[1].c / a[1].n - b[1].c / b[1].n);
+  };
+  const table = (rows, label) => rows.length ? `<table class="list"><thead><tr><th>${label}</th><th>Done</th><th>Accuracy</th><th></th><th>Avg time</th><th>Avg time when wrong</th></tr></thead><tbody>
+    ${rows.map(([k, x]) => `<tr><td>${esc(k)}</td><td>${x.n}</td><td>${pct(x.c, x.n)}%</td><td style="width:30%">${bar(x.c, x.n, pct(x.c, x.n) < 60 ? 'low' : pct(x.c, x.n) < 75 ? 'mid' : '')}</td><td>${fmtSec(x.t / x.n)}</td><td>${x.nw ? fmtSec(x.tw / x.nw) : '—'}</td></tr>`).join('')}</tbody></table>`
+    : '<p class="muted">No practice data yet.</p>';
+  const byDay = {};
+  resp.forEach(r => { const d = r.created_at.slice(0, 10); byDay[d] = byDay[d] || [0, 0]; byDay[d][0]++; if (r.correct) byDay[d][1]++; });
+  const days = Object.entries(byDay).sort().slice(-21);
+  const maxN = Math.max(1, ...days.map(d => d[1][0]));
+  const errReasons = {}; errs.forEach(e => { errReasons[e.reason || 'other'] = (errReasons[e.reason || 'other'] || 0) + 1; });
+
+  main.innerHTML = `<h1>Analytics</h1>
+  <div class="card"><h2>Official mocks</h2>${mocks.length ? `<table class="list"><thead><tr><th>Date</th><th>Exam</th><th>Total</th><th>Quant</th><th>Verbal</th><th>DI</th><th>Weight</th></tr></thead><tbody>
+    ${mocks.map(m => `<tr><td>${m.taken_on}</td><td>${esc(m.exam)}</td><td><b>${m.total}</b></td><td>${m.quant}</td><td>${m.verbal}</td><td>${m.di}</td><td class="muted">${esc(m.weight)}</td></tr>`).join('')}</tbody></table>
+    ${mocks.some(m => m.details?.subskills) ? `<h3>Sub-skill percentiles from official mocks</h3><table class="list"><thead><tr><th>Skill</th>${mocks.map(m => `<th>${m.taken_on}</th>`).join('')}</tr></thead><tbody>
+      ${[...new Set(mocks.flatMap(m => Object.keys(m.details?.subskills || {})))].map(k => `<tr><td>${esc(k)}</td>${mocks.map(m => { const v = m.details?.subskills?.[k]; return `<td class="${v !== undefined && v < 30 ? 'slow' : ''}">${v ?? '—'}</td>`; }).join('')}</tr>`).join('')}</tbody></table>` : ''}`
+    : '<p class="muted">No mocks recorded.</p>'}</div>
+  <div class="card"><h2>Practice volume, last 3 weeks</h2>${days.length ? `<div class="spark">${days.map(([d, [n, c]]) => `<div class="sp-col" title="${d}: ${n} questions, ${pct(c, n)}% correct"><span class="sp-bar" style="height:${100 * n / maxN}%"><span class="sp-ok" style="height:${pct(c, n)}%"></span></span><span class="sp-lbl">${d.slice(8)}</span></div>`).join('')}</div>` : '<p class="muted">No practice yet.</p>'}</div>
+  <div class="grid2">
+    <div class="card"><h2>By section</h2>${table(group(r => SEC_LABEL[r.question.section]), 'Section')}</div>
+    <div class="card"><h2>By question level (score band)</h2>${table(group(r => r.question.level_band || r.question.difficulty), 'Level')}</div>
+  </div>
+  <div class="card"><h2>By confidence rating</h2><p class="muted">"High" with low accuracy means you are confidently wrong: review those first.</p>${table(group(r => r.confidence ? r.confidence[0].toUpperCase() + r.confidence.slice(1) : 'Not rated'), 'Confidence')}</div>
+  <div class="card"><h2>By question type</h2>${table(group(r => `${SEC_LABEL[r.question.section]} · ${r.question.qtype}`), 'Type')}</div>
+  <div class="card"><h2>By sub-topic (weakest first)</h2>${table(group(r => `${r.question.qtype} · ${r.question.subtopic || '—'}`), 'Sub-topic')}</div>
+  <div class="card"><h2>Why you miss questions</h2>${Object.keys(errReasons).length ? `<table class="list"><tbody>${Object.entries(errReasons).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<tr><td>${k}</td><td>${v}</td><td style="width:50%">${bar(v, errs.length)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Log errors to see this.</p>'}</div>`;
+}
+
+async function viewProfile() {
+  const main = shell('profile', '');
+  main.innerHTML = `<h1>Profile</h1><div class="card"><form class="prof row wrap">
+    <label>Name<input name="display_name" value="${esc(profile.display_name || '')}"></label>
+    <label>Target score<input name="target_score" type="number" min="205" max="805" step="10" value="${profile.target_score ?? ''}"></label>
+    <label>Test date<input name="test_date" type="date" value="${profile.test_date ?? ''}"></label>
+    <label class="chk"><input type="checkbox" name="confirm" ${profile.focus?.confirm_responses === true ? 'checked' : ''}> Ask "Response Confirmation" after each answer</label>
+    <button class="btn primary" type="submit">Save</button></form></div>
+    ${profile.focus?.summary ? `<div class="card"><h2>Your focus areas</h2><div class="plan">${profile.focus.summary}</div></div>` : ''}`;
+  main.querySelector('.prof').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const upd = { display_name: fd.get('display_name'), target_score: fd.get('target_score') ? Number(fd.get('target_score')) : null, test_date: fd.get('test_date') || null, focus: { ...(profile.focus || {}), confirm_responses: !!fd.get('confirm') } };
+    profile = await must(sb.from('profiles').update(upd).eq('id', session.user.id).select().single());
+    flash(main, 'Saved.');
+  });
+}
+
+// ---------- router ----------
+async function route() {
+  const { data } = await sb.auth.getSession();
+  session = data.session;
+  const hash = location.hash.replace(/^#\/?/, '') || 'today';
+  if (!session) { viewLogin(); return; }
+  if (!profile || profile.id !== session.user.id) {
+    profile = await must(sb.from('profiles').select('*').eq('id', session.user.id).single());
+  }
+  const [name, arg] = hash.split('/');
+  const views = { practice: viewPractice, set: viewSet, result: viewResult, errors: viewErrors, analytics: viewAnalytics, profile: viewProfile, q: viewQuestion };
+  try {
+    await (views[name] || viewToday)(arg);
+  } catch (err) {
+    app.innerHTML = `<div class="boot">Something went wrong: ${esc(err.message)} <a href="#/today">Back</a></div>`;
+  }
+}
+
+window.addEventListener('hashchange', route);
+sb.auth.onAuthStateChange((event) => { if (event === 'SIGNED_OUT') { profile = null; route(); } });
+route();

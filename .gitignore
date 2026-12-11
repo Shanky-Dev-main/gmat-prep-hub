@@ -1,0 +1,4 @@
+# Local-only test page
+tools/harness.html
+.vercel
+.DS_Store
