@@ -1,6 +1,7 @@
 import { sb, must } from './db.js';
 import { startExam } from './exam.js';
 import { questionBody, wireBody, isCorrect, answerText, esc, stripTags, LETTERS } from './render.js';
+import { createAdaptive, poolIsEnough, SECTION_SIZE, SECTION_TIME, totalScore, totalAtLevel, percentile } from './adaptive.js';
 
 const app = document.getElementById('app');
 let session = null;
@@ -111,8 +112,8 @@ async function viewToday() {
   const main = shell('today', '<div class="loadingtxt">Loading…</div>');
   const uid = session.user.id;
   const [sets, attempts, due, mocks, recent, seen, bankQs] = await Promise.all([
-    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at').eq('created_by', 'claude').order('created_at', { ascending: false })),
-    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at').order('finished_at', { ascending: false }).limit(200)),
+    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind').eq('created_by', 'claude').order('id')),
+    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score').order('finished_at', { ascending: false }).limit(200)),
     must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
     must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
     must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6))),
@@ -120,16 +121,20 @@ async function viewToday() {
     fetchAll(() => sb.from('questions').select('id,stimulus_id').order('id'))
   ]);
   const qById = Object.fromEntries(bankQs.map(q => [q.id, q]));
-  const freshCount = s => unseenOnly(s.question_ids.map(id => qById[id]).filter(Boolean), seen).length;
   const doneSets = new Set(attempts.map(a => a.set_id));
+  // An adaptive sectional is taken once; its questions are picked live from the unseen pool.
+  const freshCount = s => s.kind === 'adaptive' ? (doneSets.has(s.id) ? 0 : 1) : unseenOnly(s.question_ids.map(id => qById[id]).filter(Boolean), seen).length;
+  const qCount = s => s.kind === 'adaptive' ? SECTION_SIZE[s.section] : s.question_ids.length;
+  const scores = scoreSummary(attempts);
   const lastAttempt = Object.fromEntries([...attempts].reverse().map(a => [a.set_id, a.id]));
   const daysLeft = profile.test_date ? Math.ceil((new Date(profile.test_date) - new Date(today())) / 864e5) : null;
   const weekCorrect = recent.filter(r => r.correct).length;
-  const assigned = sets.filter(s => s.for_user === uid || s.for_user === null);
+  const assigned = sets.filter(s => s.for_user === uid || s.for_user === null).sort((a, b) => (a.kind === 'adaptive' ? 0 : 1) - (b.kind === 'adaptive' ? 0 : 1) || a.id - b.id);
   const pending = assigned.filter(s => freshCount(s) > 0);
   const setAction = s => {
-    const fresh = freshCount(s), total = s.question_ids.length;
+    const fresh = freshCount(s), total = qCount(s);
     const res = doneSets.has(s.id) ? `<a href="#/result/${lastAttempt[s.id]}">Result</a>` : '';
+    if (s.kind === 'adaptive') return res || `<a class="btn primary small" href="#/set/${s.id}">Start</a>`;
     if (!fresh) return res || '<span class="muted">Already seen in other sets</span>';
     const start = `<a class="btn primary small" href="#/set/${s.id}">${fresh < total ? `Start (${fresh} new)` : 'Start'}</a>`;
     return res ? `${res} · ${start}` : start;
@@ -143,16 +148,17 @@ async function viewToday() {
     <div class="card stat"><div class="k">Days to test</div><div class="v">${daysLeft ?? '—'}</div><div class="s">${profile.test_date ? esc(profile.test_date) : '<a href="#/profile">Set date</a>'}</div></div>
     <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} V${latestMock.verbal} DI${latestMock.di}` : ''}</div></div>
     <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length} Qs</div><div class="s">${pct(weekCorrect, recent.length)}% correct</div></div>
+    <div class="card stat"><div class="k">Adaptive score</div><div class="v">${scores.total ?? '—'}</div><div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]}${scores.latest[k]?.section_score ?? '–'}`).join(' ')}${scores.total ? '' : ' · take all three'}</div></div>
     <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
   </div>
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
   <div class="card"><h2>Sets for you <span class="muted">(${pending.length} to do)</span></h2>
     ${assigned.length ? `<table class="list"><thead><tr><th>Set</th><th>Section</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
       ${assigned.map(s => `<tr class="${freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name)}</b><div class="muted">${esc(s.description || '')}</div></td>
-        <td>${SEC_LABEL[s.section] || 'Mixed'}</td><td>${s.question_ids.length}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td>
+        <td>${SEC_LABEL[s.section] || 'Mixed'}</td><td>${qCount(s)}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td>
         <td class="nowrap">${setAction(s)}</td></tr>`).join('')}
     </tbody></table>
-    <p class="muted">You never see the same question twice. If a set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
+    <p class="muted">Sectionals are adaptive: each one picks questions for you as you answer, and scores you on the 60–90 scale. Sprints are fixed and the same for every account. You never see the same question twice; if a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
   </div>
   <div class="card"><h2>Recent attempts</h2>
     ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a></td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
@@ -183,12 +189,13 @@ async function viewPractice() {
   };
   form.section.addEventListener('change', drawTypes); drawTypes();
 
-  const bankRows = await fetchAll(() => sb.from('questions').select('section,qtype,difficulty').order('id'));
+  // The builder uses the custom pool (and your own questions); adaptive and sprint questions are kept for sectionals and sprints.
+  const bankRows = await fetchAll(() => sb.from('questions').select('section,qtype,difficulty').eq('pool', 'custom').order('id'));
   const agg = {};
   bankRows.forEach(q => { const k = `${q.section}|${q.qtype}`; agg[k] = agg[k] || { easy: 0, medium: 0, hard: 0, '700+': 0 }; agg[k][q.difficulty]++; });
   main.querySelector('.bank').innerHTML = `<table class="list"><thead><tr><th>Section</th><th>Type</th><th>Easy</th><th>Medium</th><th>Hard</th><th>700+</th></tr></thead><tbody>
     ${Object.entries(agg).sort().map(([k, v]) => { const [s, t] = k.split('|'); return `<tr><td>${SEC_LABEL[s]}</td><td>${t}</td><td>${v.easy}</td><td>${v.medium}</td><td>${v.hard}</td><td>${v['700+']}</td></tr>`; }).join('')}
-    </tbody></table><p class="muted">${bankRows.length} questions in the bank.</p>`;
+    </tbody></table><p class="muted">${bankRows.length} questions available for custom sets. The rest of the bank is kept for the adaptive sectionals and the sprints.</p>`;
 
   form.addEventListener('submit', async e => {
     e.preventDefault();
@@ -198,7 +205,7 @@ async function viewPractice() {
     if (!types.length || !diffs.length) { flash(main, 'Pick at least one type and one difficulty.', 'err'); return; }
     const src = fd.get('src');
     let pool = await fetchAll(() => {
-      let q = sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).in('qtype', types).in('difficulty', diffs);
+      let q = sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).eq('pool', 'custom').in('qtype', types).in('difficulty', diffs);
       if (src === 'mine') q = q.eq('owner', session.user.id); else if (src === 'bank') q = q.is('owner', null);
       return q.order('id');
     });
@@ -227,6 +234,7 @@ async function viewPractice() {
 async function viewSet(id) {
   app.innerHTML = '<div class="boot">Loading…</div>';
   const set = await must(sb.from('sets').select('*').eq('id', id).single());
+  if (set.kind === 'adaptive') return startAdaptive(set);
   const [all, seen] = await Promise.all([loadQuestions(set.question_ids), seenSoFar()]);
   const questions = unseenOnly(all, seen);
   const section = set.section || 'mixed';
@@ -246,6 +254,42 @@ async function viewSet(id) {
   });
 }
 
+// Adaptive sectional: questions are picked one at a time from this account's unseen adaptive pool.
+async function startAdaptive(set) {
+  const sec = set.section;
+  const [done, poolRows, seen] = await Promise.all([
+    must(sb.from('attempts').select('id').eq('set_id', set.id).limit(1)),
+    fetchAll(() => sb.from('questions').select('*').eq('section', sec).eq('pool', 'adaptive').is('owner', null).order('id')),
+    seenSoFar()
+  ]);
+  if (done.length) { location.hash = `#/result/${done[0].id}`; return; }
+  const pool = unseenOnly(poolRows, seen);
+  if (!poolIsEnough(sec, pool)) {
+    const main = shell('', '');
+    main.innerHTML = `<h1>${esc(set.name)}</h1><div class="card"><p>There aren't enough questions you haven't seen yet to run a full adaptive ${SEC_LABEL[sec]} section. Ask Claude to add a new batch.</p><p><a href="#/today">Back to Today</a></p></div>`;
+    return;
+  }
+  const stimIds = [...new Set(pool.map(q => q.stimulus_id).filter(Boolean))];
+  const stims = stimIds.length ? await must(sb.from('stimuli').select('*').in('id', stimIds)) : [];
+  const byId = Object.fromEntries(stims.map(s => [s.id, s]));
+  pool.forEach(q => { q.stim = q.stimulus_id ? byId[q.stimulus_id] : null; });
+  startExam(app, {
+    title: set.name, userName: profile.display_name || '', section: sec, setId: set.id,
+    adaptive: createAdaptive(sec, pool), timeLimitSec: SECTION_TIME[sec],
+    confirmResponses: profile.focus?.confirm_responses === true,
+    onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
+    onExit: () => { location.hash = '#/today'; }
+  });
+}
+
+// Latest adaptive section score for each section, and the total they add up to.
+function scoreSummary(attempts) {
+  const latest = {};
+  attempts.filter(a => a.adaptive && a.section_score).forEach(a => { if (!latest[a.section] || a.finished_at > latest[a.section].finished_at) latest[a.section] = a; });
+  const q = latest.quant?.section_score, v = latest.verbal?.section_score, d = latest.di?.section_score;
+  return { latest, total: q && v && d ? totalScore(q, v, d) : null };
+}
+
 async function viewResult(id) {
   const main = shell('', '<div class="loadingtxt">Loading…</div>');
   const att = await must(sb.from('attempts').select('*').eq('id', id).single());
@@ -261,8 +305,15 @@ async function viewResult(id) {
 
   main.innerHTML = `${note ? `<div class="flash warn">${esc(note)}</div>` : ''}
   <h1>${esc(att.title)}</h1>
+  ${att.adaptive && att.section_score ? `<div class="cards">
+    <div class="card stat big"><div class="k">${SEC_LABEL[att.section]} score</div><div class="v">${att.section_score}</div><div class="s">likely range ${Math.max(60, Math.round(att.section_score - 5 * att.theta_se))}–${Math.min(90, Math.round(att.section_score + 5 * att.theta_se))} · scale 60–90</div></div>
+    <div class="card stat"><div class="k">Percentile</div><div class="v">${percentile(att.section, att.section_score) ?? '—'}${percentile(att.section, att.section_score) != null ? '%' : ''}</div><div class="s">of GMAT test takers${att.section === 'di' ? ' (approximate)' : ''}</div></div>
+    <div class="card stat"><div class="k">Total at this level</div><div class="v">${totalAtLevel(att.section_score)}</div><div class="s">if all three sections scored ${att.section_score}</div></div>
+    ${att.total > resp.length ? `<div class="card stat warn"><div class="k">Not reached</div><div class="v">${att.total - resp.length}</div><div class="s">counted as wrong</div></div>` : ''}
+  </div>
+  <p class="muted">Adaptive scoring: the score depends on how hard the questions you got right were, not only how many. Your final answers, including Review &amp; Edit changes, are what count. Question levels are Claude's calibrated estimates, so treat the score as a close guide, not an official one.</p>` : ''}
   <div class="cards">
-    <div class="card stat"><div class="k">Score</div><div class="v">${att.correct}/${att.total}</div><div class="s">${pct(att.correct, att.total)}%</div></div>
+    <div class="card stat"><div class="k">Correct</div><div class="v">${att.correct}/${att.total}</div><div class="s">${pct(att.correct, att.total)}%</div></div>
     <div class="card stat"><div class="k">Time used</div><div class="v">${fmtSec(att.total_time_sec)}</div><div class="s">avg ${fmtSec(att.total_time_sec / Math.max(1, att.total))} per question</div></div>
     <div class="card stat"><div class="k">Avg time, correct</div><div class="v">${fmtSec(mean(avgC))}</div></div>
     <div class="card stat ${mean(avgW) > mean(avgC) * 1.3 ? 'warn' : ''}"><div class="k">Avg time, wrong</div><div class="v">${fmtSec(mean(avgW))}</div></div>

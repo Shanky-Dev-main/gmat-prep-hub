@@ -4,6 +4,7 @@
 import { sb } from './db.js';
 import { questionBody, wireBody, readAnswer, isCorrect, esc } from './render.js';
 import { createCalculator } from './calc.js';
+import { scoreSection } from './adaptive.js';
 
 const LOAD_MS = 400;
 const SECTION_NAMES = { quant: 'Quantitative Reasoning', verbal: 'Verbal Reasoning', di: 'Data Insights', mixed: 'Practice Set' };
@@ -21,8 +22,13 @@ const ICON = {
 };
 
 export function startExam(root, opts) {
-  const { title, userName = '', questions, timeLimitSec, setId, section, confirmResponses = false, onDone, onExit } = opts;
-  const n = questions.length;
+  const { title, userName = '', timeLimitSec, setId, section, confirmResponses = false, onDone, onExit } = opts;
+  // Adaptive sections start empty: each next question is chosen from the first answers so far.
+  const engine = opts.adaptive || null;
+  const questions = engine ? [] : opts.questions;
+  const n = engine ? engine.n : questions.length;
+  const firstCorrect = [];
+  const pathSoFar = () => questions.map((q, i) => ({ q, correct: firstCorrect[i] }));
   const st = {
     phase: 'intro', idx: 0, answers: {}, times: {}, bookmarks: new Set(), confidence: {}, notes: {},
     edited: new Set(), editsLeft: 3, remaining: timeLimitSec, paused: false, readOnly: false,
@@ -177,6 +183,7 @@ export function startExam(root, opts) {
       <ul><li>Questions: ${n}</li><li>Time: ${Math.round(timeLimitSec / 60)} minutes</li></ul>
       <p>Answer each question before moving on. Use <b>Bookmark</b> (top right) to mark questions to revisit, and the <b>Confidence Rating</b> buttons to record how sure you were. <b>Notes</b> opens a scratch pad${section === 'di' ? ' and the <b>calculator</b> icon opens the on-screen calculator' : ''}.</p>
       <p>After the last question you can review any question and change up to <b>three</b> answers while time remains.</p>
+      ${engine ? `<p><b>This section is adaptive</b>, like the real GMAT: each answer decides how hard the next question is. Your section score (60–90) depends on how hard the questions you answer correctly are, not only on how many you get right. Questions you don't reach before time runs out lower your score, so answer every question.</p>` : ''}
       <p>Click <b>Start</b> to begin. The clock starts on the first question.</p></div>`;
     renderTop();
   }
@@ -186,6 +193,7 @@ export function startExam(root, opts) {
       st.phase = 'q';
       st.startedAt = new Date();
       st.timer = setInterval(tick, 1000);
+      if (engine) questions.push(...engine.next([]));
       loading(() => enterQuestion(0));
       return;
     }
@@ -200,8 +208,10 @@ export function startExam(root, opts) {
         if (!ok) return;
       }
       st.answers[st.idx] = ans;
+      firstCorrect[st.idx] = isCorrect(questions[st.idx], ans);
       leaveQuestion();
-      if (st.idx < n - 1) loading(() => enterQuestion(st.idx + 1));
+      if (engine && st.idx === questions.length - 1 && questions.length < n) questions.push(...engine.next(pathSoFar()));
+      if (st.idx < questions.length - 1) loading(() => enterQuestion(st.idx + 1));
       else loading(showReview);
       return;
     }
@@ -319,11 +329,16 @@ export function startExam(root, opts) {
     }));
     const correct = rows.filter(r => r.correct).length;
     const totalTime = rows.reduce((a, r) => a + r.time_sec, 0);
+    // Adaptive score: final answers (after Review & Edit) on the questions shown, weighted by their
+    // difficulty; questions not reached count as wrong.
+    const sc = engine ? scoreSection(section, questions.map((q, i) => ({ q, correct: rows[i].correct }))) : null;
     try {
       const { data: att, error } = await sb.from('attempts').insert({
-        set_id: setId ?? null, title, mode: 'timed', started_at: st.startedAt?.toISOString(),
+        set_id: setId ?? null, title, mode: engine ? 'adaptive' : 'timed', started_at: st.startedAt?.toISOString(),
         finished_at: new Date().toISOString(), total_time_sec: Math.round(totalTime), correct, total: n,
-        edits_used: 3 - st.editsLeft
+        edits_used: 3 - st.editsLeft, section: section === 'mixed' ? null : section, adaptive: !!engine,
+        theta: sc ? Math.round(sc.theta * 1000) / 1000 : null, theta_se: sc ? Math.round(sc.se * 1000) / 1000 : null,
+        section_score: sc ? sc.score : null
       }).select('id').single();
       if (error) throw error;
       const { error: e2 } = await sb.from('responses').insert(rows.map(r => ({ ...r, attempt_id: att.id })));

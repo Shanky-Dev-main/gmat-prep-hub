@@ -5,8 +5,10 @@ Personal GMAT Focus practice app built for **Sankalp** (first profile). Friends 
 ## What it does
 - **Practice in a test-style interface** laid out like the official practice screens: title bar with bookmark and "N of M", a Questions list, notes pad, calculator (Data Insights), timer, Confidence Rating (Low / Medium / High), Pause, Next, then Question Review & Edit with 3 edits.
 - **Question bank** in Supabase, tagged by section, type, sub-topic and a score band (for example "645-675 level"). Every answer is solved twice before it goes in. It grows in batches written by Claude.
-- **Bank size**: 400 original questions (Quant 110, Verbal 145, Data Insights 145), with difficulty calibrated against the Official Guide's easy/medium/hard splits. Answer letters are balanced, and wrong choices are written so the correct one isn't simply the longest.
-- **Sets**: 10 shared timed sets use 200 questions: Quant, Verbal and Data Insights Sectionals 1–3 (21 / 23 / 20 questions, 45 minutes each) and a Quant Sprint (8 hard questions). The other 200 are left for the custom set builder (section, types, difficulty, sub-topic, questions from the bank and/or your own).
+- **Bank size**: 569 original questions (Quant 187, Verbal 193, Data Insights 189), with difficulty calibrated against the Official Guide's easy/medium/hard splits. Answer letters are balanced, and wrong choices are written so the correct one isn't simply the longest.
+- **Three pools** (`questions.pool`): `adaptive` (sectionals), `sprint` (the six sprints) and `custom` (the set builder, plus each account's own questions). A question belongs to one pool only.
+- **Adaptive sectionals** (Quant, Verbal, Data Insights 1–3; `sets.kind = 'adaptive'`): 21 / 23 / 20 questions in 45 minutes, picked one at a time from the account's unseen adaptive pool, so two accounts get different questions. Verbal follows the real CR/RC order (4 passages of 4, 3, 3, 3); DI mixes DS ×7, TPA ×3, TA ×3, GI ×3 and two 2-question MSR sets.
+- **Sprints** (fixed, the same questions for every account): Quant, Verbal and Data Insights, each in a Hard (675–755) and a Medium (555–645) version, 8 questions at real pace.
 - **No repeats**: a question (or a passage or data set) that an account has already seen in any test never appears in a new set for that account.
 - **My questions**: each account can add its own PS, DS, CR and RC questions (for example from books they own). They are private to that account (row-level security on `questions.owner` and `stimuli.owner`) and can be used in custom sets.
 - **Results**: question-by-question time, accuracy, explanations, flag a question, add to error log.
@@ -21,7 +23,8 @@ index.html
 css/app.css      hub pages
 css/exam.css     test-style screens
 js/app.js        router and pages
-js/exam.js       section runner
+js/exam.js       section runner (fixed or adaptive)
+js/adaptive.js   adaptive question choice and scoring
 js/calc.js       on-screen calculator
 js/render.js     question types (PS, CR, RC, DS, MSR, TA, GI, TPA)
 js/db.js, js/config.js
@@ -49,3 +52,12 @@ Sign-in is username + password. There is no public sign-up: the database refuses
 4. They can change their password on the Profile page.
 
 Row-level security keeps every user's attempts, responses, error log and mocks private to them.
+
+## Adaptive scoring (`js/adaptive.js`)
+GMAC does not publish its algorithm, so this follows the published facts and standard item response theory (3-parameter logistic model):
+- Each question's difficulty comes from its level band: b = (band midpoint − 505) / 100. Guessing chance is 1/5 for five-choice questions, lower for TPA, TA and GI.
+- Ability is estimated after every answer (EAP with a wide prior). The next question is one of the 4 most informative unseen ones, spread across sub-topics.
+- The final score uses the final answers (after Review & Edit). Questions not reached count as wrong.
+- Section score = 75 + 5 × ability, clamped to 60–90. Total = 205 + (Q + V + DI − 180) × 20/3, rounded to end in 5. This reproduces the published anchors: all sections 78 → 565 (median), all 85 → 705.
+- Percentiles come from GMAC's 2026 concordance; the DI table is approximate.
+- Checked by simulation on the real pools: for section levels from 70 to 87, three sectionals in a row each score within about 0.6 points of the true level on average, ±1.5 points per test.
