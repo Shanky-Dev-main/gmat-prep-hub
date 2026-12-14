@@ -1,7 +1,7 @@
 import { sb, must } from './db.js';
 import { startExam } from './exam.js';
 import { questionBody, wireBody, isCorrect, answerText, esc, stripTags, LETTERS } from './render.js';
-import { createAdaptive, poolIsEnough, SECTION_SIZE, SECTION_TIME, totalScore, totalAtLevel, percentile } from './adaptive.js';
+import { createAdaptive, poolIsEnough, scoreSection, SECTION_SIZE, SECTION_TIME, totalScore, totalAtLevel, percentile } from './adaptive.js';
 
 const app = document.getElementById('app');
 let session = null;
@@ -113,7 +113,7 @@ async function viewToday() {
   const uid = session.user.id;
   const [sets, attempts, due, mocks, recent, seen, bankQs] = await Promise.all([
     must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind').eq('created_by', 'claude').order('id')),
-    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score').order('finished_at', { ascending: false }).limit(200)),
+    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score,rating_version').order('finished_at', { ascending: false }).limit(200)),
     must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
     must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
     must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6))),
@@ -148,7 +148,7 @@ async function viewToday() {
     <div class="card stat"><div class="k">Days to test</div><div class="v">${daysLeft ?? '—'}</div><div class="s">${profile.test_date ? esc(profile.test_date) : '<a href="#/profile">Set date</a>'}</div></div>
     <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} V${latestMock.verbal} DI${latestMock.di}` : ''}</div></div>
     <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length} Qs</div><div class="s">${pct(weekCorrect, recent.length)}% correct</div></div>
-    <div class="card stat"><div class="k">Adaptive score</div><div class="v">${scores.total ?? '—'}</div><div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]}${scores.latest[k]?.section_score ?? '–'}`).join(' ')}${scores.total ? '' : ' · take all three'}</div></div>
+    <div class="card stat"><div class="k">Adaptive score</div><div class="v">${scores.total ?? '—'}</div><div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]}${scores.latest[k]?.section_score ?? '–'}`).join(' ')}${scores.total ? '' : ' · take all three'}${attempts.some(a => a.adaptive && a.rating_version === 1) ? '<br>old-rating sectionals not counted' : ''}</div></div>
     <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
   </div>
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
@@ -161,7 +161,7 @@ async function viewToday() {
     <p class="muted">Sectionals are adaptive: each one picks questions for you as you answer, and scores you on the 60–90 scale. Sprints are fixed and the same for every account. You never see the same question twice; if a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
   </div>
   <div class="card"><h2>Recent attempts</h2>
-    ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a></td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
+    ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${a.rating_version === 1 ? ' <span class="lvl">old ratings</span>' : ''}</td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
   </div>`;
 }
 
@@ -285,7 +285,8 @@ async function startAdaptive(set) {
 // Latest adaptive section score for each section, and the total they add up to.
 function scoreSummary(attempts) {
   const latest = {};
-  attempts.filter(a => a.adaptive && a.section_score).forEach(a => { if (!latest[a.section] || a.finished_at > latest[a.section].finished_at) latest[a.section] = a; });
+  // Attempts taken on the old, easier ratings (rating_version 1) overstate the level, so they are left out.
+  attempts.filter(a => a.adaptive && a.section_score && a.rating_version !== 1).forEach(a => { if (!latest[a.section] || a.finished_at > latest[a.section].finished_at) latest[a.section] = a; });
   const q = latest.quant?.section_score, v = latest.verbal?.section_score, d = latest.di?.section_score;
   return { latest, total: q && v && d ? totalScore(q, v, d) : null };
 }
@@ -302,9 +303,13 @@ async function viewResult(id) {
   const avgC = resp.filter(r => r.correct), avgW = resp.filter(r => !r.correct);
   const mean = arr => arr.length ? arr.reduce((a, r) => a + Number(r.time_sec), 0) / arr.length : 0;
   const note = sessionStorage.getItem('note'); sessionStorage.removeItem('note');
+  // Old-rating attempts: re-score the same answers on today's (stricter) question levels.
+  const oldRated = att.rating_version === 1;
+  const rescored = oldRated && att.adaptive && att.section ? scoreSection(att.section, resp.map((r, i) => ({ q: qs[i], correct: r.correct }))).score : null;
 
   main.innerHTML = `${note ? `<div class="flash warn">${esc(note)}</div>` : ''}
   <h1>${esc(att.title)}</h1>
+  ${oldRated ? `<div class="flash warn">Taken on the old, easier ratings. In December 2026 every question was re-rated on a stricter scale, and most of the old labels were one to two bands too high${rescored != null ? `, so the ${att.section_score} below overstates your level. <b>On the new ratings, these same answers score ${rescored}.</b>` : '.'} The question levels shown on this page are the new ratings.</div>` : ''}
   ${att.adaptive && att.section_score ? `<div class="cards">
     <div class="card stat big"><div class="k">${SEC_LABEL[att.section]} score</div><div class="v">${att.section_score}</div><div class="s">likely range ${Math.max(60, Math.round(att.section_score - 5 * att.theta_se))}–${Math.min(90, Math.round(att.section_score + 5 * att.theta_se))} · scale 60–90</div></div>
     <div class="card stat"><div class="k">Percentile</div><div class="v">${percentile(att.section, att.section_score) ?? '—'}${percentile(att.section, att.section_score) != null ? '%' : ''}</div><div class="s">of GMAT test takers${att.section === 'di' ? ' (approximate)' : ''}</div></div>
