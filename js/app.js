@@ -266,7 +266,7 @@ async function viewPractice() {
   form.section.addEventListener('change', drawTypes); drawTypes();
 
   // The builder uses the custom pool (and your own questions); adaptive and sprint questions are kept for sectionals and sprints.
-  const bankRows = await fetchAll(() => sb.from('questions').select('section,qtype,difficulty').eq('pool', 'custom').order('id'));
+  const bankRows = await fetchAll(() => sb.from('questions').select('section,qtype,difficulty').eq('pool', 'custom').eq('active', true).order('id'));
   const agg = {};
   bankRows.forEach(q => { const k = `${q.section}|${q.qtype}`; agg[k] = agg[k] || { easy: 0, medium: 0, hard: 0, '700+': 0 }; agg[k][q.difficulty]++; });
   main.querySelector('.bank').innerHTML = `<table class="list"><thead><tr><th>Section</th><th>Type</th><th>Easy</th><th>Medium</th><th>Hard</th><th>700+</th></tr></thead><tbody>
@@ -281,7 +281,7 @@ async function viewPractice() {
     if (!types.length || !diffs.length) { flash(main, 'Pick at least one type and one difficulty.', 'err'); return; }
     const src = fd.get('src');
     let pool = await fetchAll(() => {
-      let q = sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).eq('pool', 'custom').in('qtype', types).in('difficulty', diffs);
+      let q = sb.from('questions').select('id,stimulus_id,subtopic,tags').eq('section', section).eq('pool', 'custom').eq('active', true).in('qtype', types).in('difficulty', diffs);
       if (src === 'mine') q = q.eq('owner', session.user.id); else if (src === 'bank') q = q.is('owner', null);
       return q.order('id');
     });
@@ -335,7 +335,7 @@ async function startAdaptive(set) {
   const sec = set.section;
   const [done, poolRows, seen] = await Promise.all([
     must(sb.from('attempts').select('id').eq('set_id', set.id).limit(1)),
-    fetchAll(() => sb.from('questions').select('*').eq('section', sec).eq('pool', 'adaptive').is('owner', null).order('id')),
+    fetchAll(() => sb.from('questions').select('*').eq('section', sec).eq('pool', 'adaptive').eq('active', true).is('owner', null).order('id')),
     seenSoFar()
   ]);
   if (done.length) { location.hash = `#/result/${done[0].id}`; return; }
@@ -370,8 +370,12 @@ function scoreSummary(attempts) {
 async function viewResult(id) {
   const main = shell('', '<div class="loadingtxt">Loading…</div>');
   const att = await must(sb.from('attempts').select('*').eq('id', id).single());
-  const resp = await must(sb.from('responses').select('*').eq('attempt_id', id).order('position'));
-  const qs = await loadQuestions(resp.map(r => r.question_id));
+  const allResp = await must(sb.from('responses').select('*').eq('attempt_id', id).order('position'));
+  const found = Object.fromEntries((await loadQuestions(allResp.map(r => r.question_id))).map(q => [q.id, q]));
+  // Keep answers and questions paired; a question that can no longer be read is left out, not misaligned.
+  const resp = allResp.filter(r => found[r.question_id]);
+  const qs = resp.map(r => found[r.question_id]);
+  const missingQs = allResp.length - resp.length;
   const logged = await must(sb.from('error_log').select('question_id').in('question_id', resp.map(r => r.question_id)));
   const loggedIds = new Set(logged.map(l => l.question_id));
   const byType = {};
@@ -385,12 +389,13 @@ async function viewResult(id) {
 
   main.innerHTML = `${note ? `<div class="flash warn">${esc(note)}</div>` : ''}
   <h1>${esc(att.title)}</h1>
+  ${missingQs ? `<div class="flash warn">${missingQs} question${missingQs > 1 ? 's are' : ' is'} no longer in the question bank, so ${missingQs > 1 ? 'they are' : 'it is'} not listed below. Your score still counts ${missingQs > 1 ? 'them' : 'it'}.</div>` : ''}
   ${oldRated ? `<div class="flash warn">Taken on the old, easier ratings. In December 2026 every question was re-rated on a stricter scale, and most of the old labels were one to two bands too high${rescored != null ? `, so the ${att.section_score} below overstates your level. <b>On the new ratings, these same answers score ${rescored}.</b>` : '.'} The question levels shown on this page are the new ratings.</div>` : ''}
   ${att.adaptive && att.section_score ? `<div class="cards">
     <div class="card stat big"><div class="k">${SEC_LABEL[att.section]} score</div><div class="v">${att.section_score}</div><div class="s">likely range ${Math.max(60, Math.round(att.section_score - 5 * att.theta_se))}–${Math.min(90, Math.round(att.section_score + 5 * att.theta_se))} · scale 60–90</div></div>
     <div class="card stat"><div class="k">Percentile</div><div class="v">${percentile(att.section, att.section_score) ?? '—'}${percentile(att.section, att.section_score) != null ? '%' : ''}</div><div class="s">of GMAT test takers${att.section === 'di' ? ' (approximate)' : ''}</div></div>
     <div class="card stat"><div class="k">Total at this level</div><div class="v">${totalAtLevel(att.section_score)}</div><div class="s">if all three sections scored ${att.section_score}</div></div>
-    ${att.total > resp.length ? `<div class="card stat warn"><div class="k">Not reached</div><div class="v">${att.total - resp.length}</div><div class="s">counted as wrong</div></div>` : ''}
+    ${att.total > allResp.length ? `<div class="card stat warn"><div class="k">Not reached</div><div class="v">${att.total - allResp.length}</div><div class="s">counted as wrong</div></div>` : ''}
   </div>
   <p class="muted">Adaptive scoring: the score depends on how hard the questions you got right were, not only how many. Your final answers, including Review &amp; Edit changes, are what count. Question levels are Claude's calibrated estimates, so treat the score as a close guide, not an official one.</p>` : ''}
   <div class="cards">
@@ -609,7 +614,7 @@ async function viewMine() {
   const main = shell('mine', '<div class="loadingtxt">Loading…</div>');
   const uid = session.user.id;
   const [mine, myStims] = await Promise.all([
-    fetchAll(() => sb.from('questions').select('id,section,qtype,subtopic,difficulty,stem,stimulus_id,created_at').eq('owner', uid).order('id', { ascending: false })),
+    fetchAll(() => sb.from('questions').select('id,section,qtype,subtopic,difficulty,stem,stimulus_id,created_at').eq('owner', uid).eq('active', true).order('id', { ascending: false })),
     must(sb.from('stimuli').select('id,title').eq('owner', uid).eq('kind', 'passage').order('id', { ascending: false }))
   ]);
   main.innerHTML = `<h1>My questions</h1>
