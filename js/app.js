@@ -112,7 +112,7 @@ async function viewToday() {
   const main = shell('today', '<div class="loadingtxt">Loading…</div>');
   const uid = session.user.id;
   const [sets, attempts, due, mocks, recent, seen, bankQs] = await Promise.all([
-    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind').eq('created_by', 'claude').order('id')),
+    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind,rating_version').eq('created_by', 'claude').order('id')),
     must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score,rating_version').order('finished_at', { ascending: false }).limit(200)),
     must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
     must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
@@ -140,6 +140,18 @@ async function viewToday() {
     return res ? `${res} · ${start}` : start;
   };
   const latestMock = mocks[0];
+  const SECTIONS = ['quant', 'verbal', 'di'];
+  const curTab = SECTIONS.includes(localStorage.getItem('todayTab')) ? localStorage.getItem('todayTab') : 'quant';
+  // [title, note, sets, folded]
+  const setGroups = sec => {
+    const ss = assigned.filter(s => s.section === sec);
+    return [
+      ['Sectionals', 'adaptive, scored 60–90', ss.filter(s => s.kind === 'adaptive'), false],
+      ['Sprints', 'one level, real pace', ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1), false],
+      ['Topic sprints', 'one topic, easy to hard', ss.filter(s => s.kind === 'topic'), false],
+      ['Old-rating sprints', 'rated on the old, easier scale', ss.filter(s => s.kind === 'fixed' && s.rating_version === 1), true]
+    ];
+  };
 
   main.innerHTML = `
   <h1>Hi ${esc(profile.display_name || '')}</h1>
@@ -153,16 +165,43 @@ async function viewToday() {
   </div>
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
   <div class="card"><h2>Sets for you <span class="muted">(${pending.length} to do)</span></h2>
-    ${assigned.length ? `<table class="list"><thead><tr><th>Set</th><th>Section</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
-      ${assigned.map(s => `<tr class="${freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name)}</b><div class="muted">${esc(s.description || '')}</div></td>
-        <td>${SEC_LABEL[s.section] || 'Mixed'}</td><td>${qCount(s)}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td>
-        <td class="nowrap">${setAction(s)}</td></tr>`).join('')}
-    </tbody></table>
-    <p class="muted">Sectionals are adaptive: each one picks questions for you as you answer, and scores you on the 60–90 scale. Sprints are fixed and the same for every account. You never see the same question twice; if a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
+    ${assigned.length ? `<div class="sec-tabs" role="tablist" aria-label="Section">
+      ${SECTIONS.map(k => `<button type="button" role="tab" id="tab-${k}" aria-controls="panel-${k}" aria-selected="${k === curTab}" tabindex="${k === curTab ? 0 : -1}">${SEC_LABEL[k]} <span class="muted">${assigned.filter(s => s.section === k && freshCount(s) > 0).length} to do</span></button>`).join('')}
+    </div>
+    ${SECTIONS.map(k => `<div class="sec-panel" role="tabpanel" id="panel-${k}" aria-labelledby="tab-${k}" ${k === curTab ? '' : 'hidden'}>
+      ${setGroups(k).map(([title, note, list, folded]) => {
+        if (!list.length) return '';
+        const table = `<table class="list"><thead><tr><th>Set</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
+          ${list.map(s => `<tr class="${freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name.replace(/^(Quant|Verbal|DI) · /, ''))}</b><div class="muted">${esc(s.description || '')}</div></td>
+            <td>${qCount(s)}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td><td class="nowrap">${setAction(s)}</td></tr>`).join('')}
+        </tbody></table>`;
+        return folded ? `<details><summary>${title} <span class="muted">${note}</span></summary>${table}</details>` : `<h3>${title} <span class="muted">${note}</span></h3>${table}`;
+      }).join('')}
+    </div>`).join('')}
+    <p class="muted">Sectionals are adaptive: each one picks questions for you as you answer, and scores you on the 60–90 scale. Sprints and topic sprints are fixed and the same for every account. You never see the same question twice; if a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
   </div>
   <div class="card"><h2>Recent attempts</h2>
     ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${a.rating_version === 1 ? ' <span class="lvl">old ratings</span>' : ''}</td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
   </div>`;
+  // Section tabs: click or arrow keys; the choice is remembered.
+  const tabs = [...main.querySelectorAll('.sec-tabs [role=tab]')];
+  const select = (btn, focus) => {
+    tabs.forEach(b => {
+      const on = b === btn;
+      b.setAttribute('aria-selected', on); b.tabIndex = on ? 0 : -1;
+      main.querySelector(`#${b.getAttribute('aria-controls')}`).hidden = !on;
+    });
+    localStorage.setItem('todayTab', btn.id.slice(4));
+    if (focus) btn.focus();
+  };
+  tabs.forEach((b, i) => {
+    b.addEventListener('click', () => select(b));
+    b.addEventListener('keydown', e => {
+      const j = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (j === undefined) return;
+      e.preventDefault(); select(tabs[(j + tabs.length) % tabs.length], true);
+    });
+  });
 }
 
 async function viewPractice() {
