@@ -20,12 +20,13 @@ const REASONS = [['concept', 'Concept gap'], ['careless', 'Careless'], ['timing'
 // ---------- helpers ----------
 const fmtSec = s => { s = Math.round(s || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const pct = (a, b) => b ? Math.round(100 * a / b) : 0;
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const today = () => new Date().toISOString().slice(0, 10);
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
 const levelTag = q => q.level_band ? `<span class="lvl">${esc(q.level_band)} level</span>` : esc(q.difficulty || '');
 
 function shell(active, inner) {
-  const nav = [['today', 'Today'], ['practice', 'Practice'], ['errors', 'Error Log'], ['analytics', 'Analytics'], ['mine', 'My questions'], ['profile', 'Profile']];
+  const nav = [['today', 'Today'], ['quant', 'Quant'], ['verbal', 'Verbal'], ['di', 'Data Insights'], ['practice', 'Practice'], ['errors', 'Error Log'], ['analytics', 'Analytics'], ['mine', 'My questions'], ['profile', 'Profile']];
   app.innerHTML = `<div class="hub">
     <header class="hub-head"><div class="brand">GMAT Prep Hub</div>
       <nav>${nav.map(([k, l]) => `<a href="#/${k}" class="${active === k ? 'active' : ''}">${l}</a>`).join('')}</nav>
@@ -108,49 +109,117 @@ function viewLogin() {
   });
 }
 
-async function viewToday() {
-  const main = shell('today', '<div class="loadingtxt">Loading…</div>');
+const SECTIONS = ['quant', 'verbal', 'di'];
+const LEVELS = [['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard'], ['700+', '700+']];
+// Topic sprint rows on each section page, in this order. A set's `topic` must match one of these.
+const TOPICS = {
+  quant: ['Number properties', 'Percents, ratios & fractions', 'Algebra, exponents & roots', 'Inequalities & absolute value', 'Sequences & functions', 'Rates, work & word problems', 'Statistics & overlapping sets', 'Counting & probability'],
+  verbal: ['CR: Assumption', 'CR: Strengthen', 'CR: Weaken', 'CR: Inference', 'CR: Explain a discrepancy', 'CR: Evaluate & plans', 'CR: Flaw & boldface', 'Reading Comprehension A', 'Reading Comprehension B'],
+  di: ['DS: Number properties', 'DS: Algebra & word problems', 'Two-Part Analysis', 'Table Analysis', 'Graphics Interpretation', 'Multi-Source Reasoning']
+};
+
+// Sets this account can take, and what it has done with each. Shared by Today and the section pages.
+async function loadSetData() {
   const uid = session.user.id;
-  const [sets, attempts, due, mocks, recent, seen, bankQs] = await Promise.all([
-    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind,rating_version').eq('created_by', 'claude').order('id')),
-    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score,rating_version').order('finished_at', { ascending: false }).limit(200)),
-    must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
-    must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
-    must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6))),
+  const [sets, attempts, seen, bankQs] = await Promise.all([
+    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind,rating_version,topic,level').eq('created_by', 'claude').order('id')),
+    must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score,rating_version').order('finished_at', { ascending: false }).limit(500)),
     seenSoFar(),
     fetchAll(() => sb.from('questions').select('id,stimulus_id').order('id'))
   ]);
   const qById = Object.fromEntries(bankQs.map(q => [q.id, q]));
   const doneSets = new Set(attempts.map(a => a.set_id));
+  const lastAttempt = {};
+  attempts.forEach(a => { if (!lastAttempt[a.set_id]) lastAttempt[a.set_id] = a; }); // newest first
   // An adaptive sectional is taken once; its questions are picked live from the unseen pool.
   const freshCount = s => s.kind === 'adaptive' ? (doneSets.has(s.id) ? 0 : 1) : unseenOnly(s.question_ids.map(id => qById[id]).filter(Boolean), seen).length;
   const qCount = s => s.kind === 'adaptive' ? SECTION_SIZE[s.section] : s.question_ids.length;
-  const scores = scoreSummary(attempts);
-  const lastAttempt = Object.fromEntries([...attempts].reverse().map(a => [a.set_id, a.id]));
-  const daysLeft = profile.test_date ? Math.ceil((new Date(profile.test_date) - new Date(today())) / 864e5) : null;
-  const weekCorrect = recent.filter(r => r.correct).length;
   const assigned = sets.filter(s => s.for_user === uid || s.for_user === null).sort((a, b) => (a.kind === 'adaptive' ? 0 : 1) - (b.kind === 'adaptive' ? 0 : 1) || a.id - b.id);
-  const pending = assigned.filter(s => freshCount(s) > 0);
   const setAction = s => {
     const fresh = freshCount(s), total = qCount(s);
-    const res = doneSets.has(s.id) ? `<a href="#/result/${lastAttempt[s.id]}">Result</a>` : '';
+    const res = doneSets.has(s.id) ? `<a href="#/result/${lastAttempt[s.id].id}">Result</a>` : '';
     if (s.kind === 'adaptive') return res || `<a class="btn primary small" href="#/set/${s.id}">Start</a>`;
     if (!fresh) return res || '<span class="muted">Already seen in other sets</span>';
     const start = `<a class="btn primary small" href="#/set/${s.id}">${fresh < total ? `Start (${fresh} new)` : 'Start'}</a>`;
     return res ? `${res} · ${start}` : start;
   };
+  return { attempts, assigned, freshCount, qCount, setAction, lastAttempt, doneSets };
+}
+
+function setTable(list, d) {
+  return `<div class="table-scroll"><table class="list sets"><thead><tr><th>Set</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
+    ${list.map(s => `<tr class="${d.freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name.replace(/^(Quant|Verbal|DI|Data Insights) · /, ''))}</b><div class="muted">${esc(s.description || '')}</div></td>
+      <td>${d.qCount(s)}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td><td class="nowrap">${d.setAction(s)}</td></tr>`).join('')}
+  </tbody></table></div>`;
+}
+
+// One page per section: adaptive mocks, sprints, and topic sprints by level.
+async function viewSection(sec) {
+  const main = shell(sec, '<div class="loadingtxt">Loading…</div>');
+  const d = await loadSetData();
+  const ss = d.assigned.filter(s => s.section === sec);
+  const mocks = ss.filter(s => s.kind === 'adaptive');
+  const sprints = ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1);
+  const oldSprints = ss.filter(s => s.kind === 'fixed' && s.rating_version === 1);
+  const topicSets = ss.filter(s => s.kind === 'topic' && s.topic && s.level);
+  const latest = scoreSummary(d.attempts).latest[sec];
+  const cell = (topic, lvl) => {
+    const s = topicSets.find(x => x.topic === topic && x.level === lvl);
+    if (!s) return '<td class="tcell"><span class="muted">Coming soon</span></td>';
+    const fresh = d.freshCount(s), att = d.lastAttempt[s.id];
+    const res = att ? `<a href="#/result/${att.id}" aria-label="${esc(topic)}, ${lvl}: result ${att.correct} of ${att.total}">${att.correct}/${att.total}</a>` : '';
+    const start = fresh ? `<a class="btn small ${att ? '' : 'primary'}" href="#/set/${s.id}" aria-label="Start ${esc(topic)}, ${lvl}">${att ? `Do ${fresh} new` : 'Start'}</a>` : '';
+    return `<td class="tcell">${[res, start].filter(Boolean).join(' ') || '<span class="muted">Seen</span>'}</td>`;
+  };
+  const topicTime = topicSets[0] ? Math.round(topicSets[0].time_limit_sec / 60) : null;
+
+  main.innerHTML = `
+  <h1>${SEC_LABEL[sec]}</h1>
+  <nav class="subnav" aria-label="On this page"><a href="#mocks">Sectional mocks</a><a href="#sprints">Sprints</a><a href="#topics">Topic sprints</a></nav>
+  <section class="card" id="mocks" aria-labelledby="h-mocks"><h2 id="h-mocks">Sectional mocks <span class="muted">adaptive, ${SECTION_SIZE[sec]} questions in 45 min, scored 60–90</span></h2>
+    ${latest ? `<p>Latest score: <b>${latest.section_score}</b> <span class="muted">(${new Date(latest.finished_at).toLocaleDateString()})</span></p>` : ''}
+    ${mocks.length ? setTable(mocks, d) : '<p class="muted">No sectional mocks yet.</p>'}
+  </section>
+  <section class="card" id="sprints" aria-labelledby="h-sprints"><h2 id="h-sprints">Sprints <span class="muted">one level, mixed topics, real pace</span></h2>
+    ${sprints.length ? setTable(sprints, d) : '<p class="muted">No sprints yet.</p>'}
+    ${oldSprints.length ? `<details><summary>Old-rating sprints <span class="muted">rated on the old, easier scale</span></summary>${setTable(oldSprints, d)}</details>` : ''}
+  </section>
+  <section class="card" id="topics" aria-labelledby="h-topics"><h2 id="h-topics">Topic sprints <span class="muted">10 questions on one topic at one level${topicTime ? `, ${topicTime} min` : ''}</span></h2>
+    <div class="table-scroll"><table class="list topic-grid"><thead><tr><th scope="col">Topic</th>${LEVELS.map(([, l]) => `<th scope="col">${l}</th>`).join('')}</tr></thead><tbody>
+      ${TOPICS[sec].map(t => `<tr><th scope="row">${esc(t)}</th>${LEVELS.map(([k]) => cell(t, k)).join('')}</tr>`).join('')}
+    </tbody></table></div>
+    <p class="muted">Easy is below 555 level, Medium 555–645, Hard 645–705, 700+ from 705. "Coming soon" sprints are still being written.</p>
+  </section>
+  <p class="muted">You never see the same question twice. If a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>`;
+  // The router owns the URL hash, so in-page links scroll instead of changing it.
+  main.querySelectorAll('.subnav a').forEach(a => a.addEventListener('click', e => {
+    e.preventDefault();
+    const target = main.querySelector(a.getAttribute('href'));
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    target.querySelector('h2').focus({ preventScroll: true });
+  }));
+  main.querySelectorAll('section.card > h2').forEach(h => { h.tabIndex = -1; });
+}
+
+async function viewToday() {
+  const main = shell('today', '<div class="loadingtxt">Loading…</div>');
+  const [d, due, mocks, recent] = await Promise.all([
+    loadSetData(),
+    must(sb.from('error_log').select('id', { count: 'exact' }).eq('resolved', false).lte('next_review', today())),
+    must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
+    must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6)))
+  ]);
+  const { attempts, assigned, freshCount } = d;
+  const scores = scoreSummary(attempts);
+  const daysLeft = profile.test_date ? Math.ceil((new Date(profile.test_date) - new Date(today())) / 864e5) : null;
+  const weekCorrect = recent.filter(r => r.correct).length;
   const latestMock = mocks[0];
-  const SECTIONS = ['quant', 'verbal', 'di'];
-  const curTab = SECTIONS.includes(localStorage.getItem('todayTab')) ? localStorage.getItem('todayTab') : 'quant';
-  // [title, note, sets, folded]
-  const setGroups = sec => {
-    const ss = assigned.filter(s => s.section === sec);
-    return [
-      ['Sectionals', 'adaptive, scored 60–90', ss.filter(s => s.kind === 'adaptive'), false],
-      ['Sprints', 'one level, real pace', ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1), false],
-      ['Topic sprints', 'one topic, easy to hard', ss.filter(s => s.kind === 'topic'), false],
-      ['Old-rating sprints', 'rated on the old, easier scale', ss.filter(s => s.kind === 'fixed' && s.rating_version === 1), true]
-    ];
+  const secCard = k => {
+    const ss = assigned.filter(s => s.section === k);
+    const todo = kind => ss.filter(s => s.kind === kind && freshCount(s) > 0).length;
+    return `<a class="card sec-card" href="#/${k}"><h2>${SEC_LABEL[k]}</h2>
+      <div class="v">${scores.latest[k]?.section_score ?? '—'}</div><div class="muted">latest sectional score</div>
+      <ul><li>${plural(todo('adaptive'), 'sectional mock')} to do</li><li>${plural(ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1 && freshCount(s) > 0).length, 'sprint')} to do</li><li>${plural(todo('topic'), 'topic sprint')} to do</li></ul></a>`;
   };
 
   main.innerHTML = `
@@ -164,44 +233,10 @@ async function viewToday() {
     <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
   </div>
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
-  <div class="card"><h2>Sets for you <span class="muted">(${pending.length} to do)</span></h2>
-    ${assigned.length ? `<div class="sec-tabs" role="tablist" aria-label="Section">
-      ${SECTIONS.map(k => `<button type="button" role="tab" id="tab-${k}" aria-controls="panel-${k}" aria-selected="${k === curTab}" tabindex="${k === curTab ? 0 : -1}">${SEC_LABEL[k]} <span class="muted">${assigned.filter(s => s.section === k && freshCount(s) > 0).length} to do</span></button>`).join('')}
-    </div>
-    ${SECTIONS.map(k => `<div class="sec-panel" role="tabpanel" id="panel-${k}" aria-labelledby="tab-${k}" ${k === curTab ? '' : 'hidden'}>
-      ${setGroups(k).map(([title, note, list, folded]) => {
-        if (!list.length) return '';
-        const table = `<table class="list"><thead><tr><th>Set</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
-          ${list.map(s => `<tr class="${freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name.replace(/^(Quant|Verbal|DI) · /, ''))}</b><div class="muted">${esc(s.description || '')}</div></td>
-            <td>${qCount(s)}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td><td class="nowrap">${setAction(s)}</td></tr>`).join('')}
-        </tbody></table>`;
-        return folded ? `<details><summary>${title} <span class="muted">${note}</span></summary>${table}</details>` : `<h3>${title} <span class="muted">${note}</span></h3>${table}`;
-      }).join('')}
-    </div>`).join('')}
-    <p class="muted">Sectionals are adaptive: each one picks questions for you as you answer, and scores you on the 60–90 scale. Sprints and topic sprints are fixed and the same for every account. You never see the same question twice; if a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>` : '<p class="muted">No sets yet.</p>'}
-  </div>
+  <div class="sec-cards">${SECTIONS.map(secCard).join('')}</div>
   <div class="card"><h2>Recent attempts</h2>
     ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${a.rating_version === 1 ? ' <span class="lvl">old ratings</span>' : ''}</td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
   </div>`;
-  // Section tabs: click or arrow keys; the choice is remembered.
-  const tabs = [...main.querySelectorAll('.sec-tabs [role=tab]')];
-  const select = (btn, focus) => {
-    tabs.forEach(b => {
-      const on = b === btn;
-      b.setAttribute('aria-selected', on); b.tabIndex = on ? 0 : -1;
-      main.querySelector(`#${b.getAttribute('aria-controls')}`).hidden = !on;
-    });
-    localStorage.setItem('todayTab', btn.id.slice(4));
-    if (focus) btn.focus();
-  };
-  tabs.forEach((b, i) => {
-    b.addEventListener('click', () => select(b));
-    b.addEventListener('keydown', e => {
-      const j = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
-      if (j === undefined) return;
-      e.preventDefault(); select(tabs[(j + tabs.length) % tabs.length], true);
-    });
-  });
 }
 
 async function viewPractice() {
@@ -280,7 +315,7 @@ async function viewSet(id) {
   if (!questions.length) {
     const main = shell('', '');
     main.innerHTML = `<h1>${esc(set.name)}</h1><div class="card"><p>You've already seen every question in this set, so there's nothing new to attempt here.</p>
-      <p><a href="#/today">Back to Today</a> · <a href="#/practice">Build a set from unseen questions</a></p></div>`;
+      <p><a href="#/${SECTIONS.includes(set.section) ? set.section : 'today'}">Back to ${SEC_LABEL[set.section] || 'Today'}</a> · <a href="#/practice">Build a set from unseen questions</a></p></div>`;
     return;
   }
   const fullTime = set.time_limit_sec || Math.round(all.length * (SEC_PACE[section] || 120));
@@ -289,7 +324,7 @@ async function viewSet(id) {
     timeLimitSec: Math.round(fullTime * questions.length / all.length),
     confirmResponses: profile.focus?.confirm_responses === true,
     onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
-    onExit: () => { location.hash = '#/today'; }
+    onExit: () => { location.hash = SECTIONS.includes(set.section) ? `#/${set.section}` : '#/today'; }
   });
 }
 
@@ -305,7 +340,7 @@ async function startAdaptive(set) {
   const pool = unseenOnly(poolRows, seen);
   if (!poolIsEnough(sec, pool)) {
     const main = shell('', '');
-    main.innerHTML = `<h1>${esc(set.name)}</h1><div class="card"><p>There aren't enough questions you haven't seen yet to run a full adaptive ${SEC_LABEL[sec]} section. Ask Claude to add a new batch.</p><p><a href="#/today">Back to Today</a></p></div>`;
+    main.innerHTML = `<h1>${esc(set.name)}</h1><div class="card"><p>There aren't enough questions you haven't seen yet to run a full adaptive ${SEC_LABEL[sec]} section. Ask Claude to add a new batch.</p><p><a href="#/${sec}">Back to ${SEC_LABEL[sec]}</a></p></div>`;
     return;
   }
   const stimIds = [...new Set(pool.map(q => q.stimulus_id).filter(Boolean))];
@@ -317,7 +352,7 @@ async function startAdaptive(set) {
     adaptive: createAdaptive(sec, pool), timeLimitSec: SECTION_TIME[sec],
     confirmResponses: profile.focus?.confirm_responses === true,
     onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
-    onExit: () => { location.hash = '#/today'; }
+    onExit: () => { location.hash = SECTIONS.includes(set.section) ? `#/${set.section}` : '#/today'; }
   });
 }
 
@@ -660,7 +695,7 @@ async function route() {
   const hash = location.hash.replace(/^#\/?/, '') || 'today';
   if (!session) { viewLogin(); return; }
   const [name, arg] = hash.split('/');
-  const views = { practice: viewPractice, set: viewSet, result: viewResult, errors: viewErrors, analytics: viewAnalytics, profile: viewProfile, q: viewQuestion, mine: viewMine };
+  const views = { quant: () => viewSection('quant'), verbal: () => viewSection('verbal'), di: () => viewSection('di'), practice: viewPractice, set: viewSet, result: viewResult, errors: viewErrors, analytics: viewAnalytics, profile: viewProfile, q: viewQuestion, mine: viewMine };
   try {
     if (!profile || profile.id !== session.user.id) {
       profile = await must(sb.from('profiles').select('*').eq('id', session.user.id).single());
