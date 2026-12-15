@@ -165,12 +165,14 @@ async function viewSection(sec) {
   const latest = scoreSummary(d.attempts).latest[sec];
   const cell = (topic, lvl) => {
     const s = topicSets.find(x => x.topic === topic && x.level === lvl);
-    if (!s) return '<td class="tcell"><span class="muted">Coming soon</span></td>';
+    const lbl = LEVELS.find(([k]) => k === lvl)[1];
+    if (!s) return `<td class="tcell" data-l="${lbl}"><span class="muted">Coming soon</span></td>`;
     const fresh = d.freshCount(s), att = d.lastAttempt[s.id];
     const res = att ? `<a href="#/result/${att.id}" aria-label="${esc(topic)}, ${lvl}: result ${att.correct} of ${att.total}">${att.correct}/${att.total}</a>` : '';
     const start = fresh ? `<a class="btn small ${att ? '' : 'primary'}" href="#/set/${s.id}" aria-label="Start ${esc(topic)}, ${lvl}">${att ? `Do ${fresh} new` : 'Start'}</a>` : '';
-    return `<td class="tcell">${[res, start].filter(Boolean).join(' ') || '<span class="muted">Seen</span>'}</td>`;
+    return `<td class="tcell" data-l="${lbl}">${[res, start].filter(Boolean).join(' ') || '<span class="muted">Seen</span>'}</td>`;
   };
+  const missing = TOPICS[sec].some(t => LEVELS.some(([k]) => !topicSets.find(x => x.topic === t && x.level === k)));
   const topicTime = topicSets[0] ? Math.round(topicSets[0].time_limit_sec / 60) : null;
 
   main.innerHTML = `
@@ -188,7 +190,7 @@ async function viewSection(sec) {
     <div class="table-scroll"><table class="list topic-grid"><thead><tr><th scope="col">Topic</th>${LEVELS.map(([, l]) => `<th scope="col">${l}</th>`).join('')}</tr></thead><tbody>
       ${TOPICS[sec].map(t => `<tr><th scope="row">${esc(t)}</th>${LEVELS.map(([k]) => cell(t, k)).join('')}</tr>`).join('')}
     </tbody></table></div>
-    <p class="muted">Easy is below 555 level, Medium 555–645, Hard 645–705, 700+ from 705. "Coming soon" sprints are still being written.</p>
+    <p class="muted">Easy is below 555 level, Medium 555–645, Hard 645–705, 700+ from 705.${missing ? ' "Coming soon" sprints are still being written.' : ''}</p>
   </section>
   <p class="muted">You never see the same question twice. If a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>`;
   // The router owns the URL hash, so in-page links scroll instead of changing it.

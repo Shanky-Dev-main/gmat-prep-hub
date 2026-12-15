@@ -112,3 +112,13 @@ input, select { font: inherit; font-size: 14px; padding: 7px 9px; border: 1px so
 .login-form .msg { font-size: 14px; color: var(--muted); min-height: 1em; margin: 0; }
 table.topic-grid tbody th[scope=row] { text-transform: none; letter-spacing: 0; color: var(--ink); font-size: 14px; }
 table.topic-grid tbody th[scope=row] { position: sticky; left: 0; background: #fff; }
+/* Phones: each topic becomes a block, its name on top and the four levels side by side, each labelled. */
+@media (max-width: 600px) {
+  table.topic-grid { min-width: 0; }
+  table.topic-grid thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  table.topic-grid tr { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--line); padding: 6px 0; }
+  table.topic-grid tbody th[scope=row] { grid-column: 1 / -1; position: static; width: auto; border: 0; padding: 4px 4px 2px; }
+  table.topic-grid td.tcell { width: auto; border: 0; padding: 4px 2px; }
+  table.topic-grid td.tcell::before { content: attr(data-l); display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  table.topic-grid td.tcell a:not(.btn) { display: block; margin: 0 0 3px; }
+}
