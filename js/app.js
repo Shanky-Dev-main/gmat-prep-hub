@@ -1,7 +1,7 @@
 import { sb, must } from './db.js';
 import { startExam } from './exam.js';
 import { questionBody, wireBody, isCorrect, answerText, esc, stripTags, LETTERS } from './render.js';
-import { createAdaptive, poolIsEnough, scoreSection, SECTION_SIZE, SECTION_TIME, totalScore, totalAtLevel, percentile } from './adaptive.js';
+import { createAdaptive, poolIsEnough, SECTION_SIZE, SECTION_TIME, totalScore, totalAtLevel, percentile } from './adaptive.js';
 
 const app = document.getElementById('app');
 let session = null;
@@ -165,8 +165,7 @@ async function viewSection(sec) {
   const d = await loadSetData();
   const ss = d.assigned.filter(s => s.section === sec);
   const mocks = ss.filter(s => s.kind === 'adaptive');
-  const sprints = ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1);
-  const oldSprints = ss.filter(s => s.kind === 'fixed' && s.rating_version === 1);
+  const sprints = ss.filter(s => s.kind === 'fixed');
   const topicSets = ss.filter(s => s.kind === 'topic' && s.topic && s.level);
   const latest = scoreSummary(d.attempts).latest[sec];
   const cell = (topic, lvl) => {
@@ -183,15 +182,14 @@ async function viewSection(sec) {
 
   main.innerHTML = `
   <h1>${SEC_LABEL[sec]}</h1>
-  <nav class="subnav" aria-label="On this page"><a href="#mocks">Sectional mocks</a><a href="#sprints">Sprints</a><a href="#topics">Topic sprints</a></nav>
+  <nav class="subnav" aria-label="On this page"><a href="#mocks">Sectional mocks</a>${sprints.length ? '<a href="#sprints">Sprints</a>' : ''}<a href="#topics">Topic sprints</a></nav>
   <section class="card" id="mocks" aria-labelledby="h-mocks"><h2 id="h-mocks">Sectional mocks <span class="muted">adaptive, ${SECTION_SIZE[sec]} questions in 45 min, scored 60–90</span></h2>
     ${latest ? `<p>Latest score: <b>${latest.section_score}</b> <span class="muted">(${new Date(latest.finished_at).toLocaleDateString()})</span></p>` : ''}
     ${mocks.length ? setTable(mocks, d) : '<p class="muted">No sectional mocks yet.</p>'}
   </section>
-  <section class="card" id="sprints" aria-labelledby="h-sprints"><h2 id="h-sprints">Sprints <span class="muted">one level, mixed topics, real pace</span></h2>
-    ${sprints.length ? setTable(sprints, d) : '<p class="muted">No sprints yet.</p>'}
-    ${oldSprints.length ? `<details><summary>Old-rating sprints <span class="muted">rated on the old, easier scale</span></summary>${setTable(oldSprints, d)}</details>` : ''}
-  </section>
+  ${sprints.length ? `<section class="card" id="sprints" aria-labelledby="h-sprints"><h2 id="h-sprints">Sprints <span class="muted">one level, mixed topics, real pace</span></h2>
+    ${setTable(sprints, d)}
+  </section>` : ''}
   <section class="card" id="topics" aria-labelledby="h-topics"><h2 id="h-topics">Topic sprints <span class="muted">10 questions on one topic at one level${topicTime ? `, ${topicTime} min` : ''}</span></h2>
     <div class="table-scroll"><table class="list topic-grid"><thead><tr><th scope="col">Topic</th>${LEVELS.map(([, l]) => `<th scope="col">${l}</th>`).join('')}</tr></thead><tbody>
       ${TOPICS[sec].map(t => `<tr><th scope="row">${esc(t)}</th>${LEVELS.map(([k]) => cell(t, k)).join('')}</tr>`).join('')}
@@ -227,7 +225,7 @@ async function viewToday() {
     const todo = kind => ss.filter(s => s.kind === kind && freshCount(s) > 0).length;
     return `<a class="card sec-card" href="#/${k}"><h2>${SEC_LABEL[k]}</h2>
       <div class="v">${scores.latest[k]?.section_score ?? '—'}</div><div class="muted">latest sectional score</div>
-      <ul><li>${plural(todo('adaptive'), 'sectional mock')} to do</li><li>${plural(ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1 && freshCount(s) > 0).length, 'sprint')} to do</li><li>${plural(todo('topic'), 'topic sprint')} to do</li></ul></a>`;
+      <ul><li>${plural(todo('adaptive'), 'sectional mock')} to do</li>${todo('fixed') ? `<li>${plural(todo('fixed'), 'sprint')} to do</li>` : ''}<li>${plural(todo('topic'), 'topic sprint')} to do</li></ul></a>`;
   };
 
   const first = esc((profile.display_name || '').trim().split(' ')[0]);
@@ -393,15 +391,10 @@ async function viewResult(id) {
   const avgC = resp.filter(r => r.correct), avgW = resp.filter(r => !r.correct);
   const mean = arr => arr.length ? arr.reduce((a, r) => a + Number(r.time_sec), 0) / arr.length : 0;
   const note = sessionStorage.getItem('note'); sessionStorage.removeItem('note');
-  // Old-rating attempts: re-score the same answers on today's (stricter) question levels.
-  const oldRated = att.rating_version === 1;
-  const rescored = oldRated && att.adaptive && att.section ? scoreSection(att.section, resp.map((r, i) => ({ q: qs[i], correct: r.correct }))).score : null;
-
   main.innerHTML = `${note ? `<div class="flash warn">${esc(note)}</div>` : ''}
   <h1>${esc(att.title)}</h1>
   ${missingQs ? `<div class="flash warn">${missingQs} question${missingQs > 1 ? 's are' : ' is'} no longer in the question bank, so ${missingQs > 1 ? 'they are' : 'it is'} not listed below. Your score still counts ${missingQs > 1 ? 'them' : 'it'}.</div>` : ''}
-  ${!oldRated && att.section && prevBank(att) ? `<div class="flash warn">Taken on the previous question bank. In December 2026 the ${SEC_LABEL[att.section]} bank was rewritten to match official question length and difficulty, so this result is kept for your records but no longer counts toward your scores.</div>` : ''}
-  ${oldRated ? `<div class="flash warn">Taken on the old, easier ratings. In December 2026 every question was re-rated on a stricter scale, and most of the old labels were one to two bands too high${rescored != null ? `, so the ${att.section_score} below overstates your level. <b>On the new ratings, these same answers score ${rescored}.</b>` : '.'} The question levels shown on this page are the new ratings.</div>` : ''}
+  ${att.section && prevBank(att) ? `<div class="flash warn">Taken on the previous question bank. In December 2026 the ${SEC_LABEL[att.section]} bank was rewritten to match official question length and difficulty, so this result is kept for your records but no longer counts toward your scores.</div>` : ''}
   ${att.adaptive && att.section_score ? `<div class="cards">
     <div class="card stat big"><div class="k">${SEC_LABEL[att.section]} score</div><div class="v">${att.section_score}</div><div class="s">likely range ${Math.max(60, Math.round(att.section_score - 5 * att.theta_se))}–${Math.min(90, Math.round(att.section_score + 5 * att.theta_se))} · scale 60–90</div></div>
     <div class="card stat"><div class="k">Percentile</div><div class="v">${percentile(att.section, att.section_score) ?? '—'}${percentile(att.section, att.section_score) != null ? '%' : ''}</div><div class="s">of GMAT test takers${att.section === 'di' ? ' (approximate)' : ''}</div></div>
