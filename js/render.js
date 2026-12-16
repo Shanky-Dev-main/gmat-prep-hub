@@ -125,7 +125,7 @@ export function wireBody(root) {
     const tbody = selEl.closest('.ta').querySelector('tbody');
     const rows = [...tbody.querySelectorAll('tr')];
     const key = r => r.children[col].textContent.trim();
-    const num = v => Number(v.replace(/[^0-9.\-]/g, ''));
+    const num = v => Number(v.replace(/−/g, '-').replace(/[^0-9.\-]/g, ''));
     const allNum = rows.every(r => key(r) !== '' && !isNaN(num(key(r))));
     rows.sort((a, b) => allNum ? num(key(a)) - num(key(b)) : key(a).localeCompare(key(b)));
     rows.forEach(r => tbody.appendChild(r));

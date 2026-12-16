@@ -121,7 +121,7 @@ const TOPICS = {
 
 // The question bank each section is on now. The bank was rebuilt in December 2026 (version 3);
 // attempts taken on an earlier bank stay viewable but don't count toward scores.
-const BANK_VERSION = { quant: 2, verbal: 3, di: 2 };
+const BANK_VERSION = { quant: 2, verbal: 3, di: 3 };
 const prevBank = a => (a.rating_version || 0) < (BANK_VERSION[a.section] || 2);
 
 // Sets this account can take, and what it has done with each. Shared by Today and the section pages.
