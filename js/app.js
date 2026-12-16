@@ -28,9 +28,9 @@ const levelTag = q => q.level_band ? `<span class="lvl">${esc(q.level_band)} lev
 function shell(active, inner) {
   const nav = [['today', 'Today'], ['quant', 'Quant'], ['verbal', 'Verbal'], ['di', 'Data Insights'], ['practice', 'Practice'], ['errors', 'Error Log'], ['analytics', 'Analytics'], ['mine', 'My questions'], ['profile', 'Profile']];
   app.innerHTML = `<div class="hub">
-    <header class="hub-head"><div class="brand">GMAT Prep Hub</div>
-      <nav>${nav.map(([k, l]) => `<a href="#/${k}" class="${active === k ? 'active' : ''}">${l}</a>`).join('')}</nav>
-      <div class="who">${esc(profile?.display_name || '')} <button class="link signout" type="button">Sign out</button></div></header>
+    <header class="hub-head"><a class="brand" href="#/today">GMAT <b>Prep Hub</b></a>
+      <nav>${nav.map(([k, l]) => `<a href="#/${k}" class="${active === k ? 'active' : ''}"${active === k ? ' aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
+      <div class="who"><span class="avatar" aria-hidden="true">${esc((profile?.display_name || '?').trim().charAt(0).toUpperCase())}</span>${esc(profile?.display_name || '')} <button class="link signout" type="button">Sign out</button></div></header>
     <main class="hub-main">${inner}</main></div>`;
   app.querySelector('.signout').addEventListener('click', async () => { await sb.auth.signOut(); location.hash = '#/login'; });
   return app.querySelector('.hub-main');
@@ -87,7 +87,8 @@ const usernameToEmail = u => `${u.trim().toLowerCase()}@users.gmat-prep-hub.app`
 
 function viewLogin() {
   app.innerHTML = `<div class="login"><div class="login-card">
-    <h1>GMAT Prep Hub</h1>
+    <h1>GMAT <span class="grad-text">Prep Hub</span></h1>
+    <p class="login-sub">Sign in to continue your practice.</p>
     <form class="login-form">
       <label>Username<input name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
       <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
@@ -229,20 +230,24 @@ async function viewToday() {
       <ul><li>${plural(todo('adaptive'), 'sectional mock')} to do</li><li>${plural(ss.filter(s => s.kind === 'fixed' && s.rating_version !== 1 && freshCount(s) > 0).length, 'sprint')} to do</li><li>${plural(todo('topic'), 'topic sprint')} to do</li></ul></a>`;
   };
 
+  const first = esc((profile.display_name || '').trim().split(' ')[0]);
+  const longDate = new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+  const sub = [daysLeft != null ? `<b>${daysLeft}</b> days to your test` : '<a href="#/profile">Set your test date</a>', profile.target_score ? `target <b>${profile.target_score}</b>` : ''].filter(Boolean).join(' · ');
+  const shortDate = d => new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
   main.innerHTML = `
-  <h1>Hi ${esc(profile.display_name || '')}</h1>
+  <div class="hero"><div><p class="eyebrow">${longDate}</p><h1>Hi ${first}</h1><p class="hero-sub">${sub}</p></div>
+    <div class="hero-score"><div class="k">Adaptive score</div><div class="v ${scores.total ? 'grad-text' : ''}">${scores.total ?? '—'}</div>
+      <div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]} <b>${scores.latest[k]?.section_score ?? '–'}</b>`).join(' · ')}${scores.total ? '' : '<br>take all three sectionals for a total'}${attempts.some(a => a.adaptive && prevBank(a)) ? '<br>previous-bank sectionals not counted' : ''}</div></div></div>
+  <div class="sec-cards">${SECTIONS.map(secCard).join('')}</div>
   <div class="cards">
-    <div class="card stat"><div class="k">Target</div><div class="v">${profile.target_score ?? '—'}</div></div>
-    <div class="card stat"><div class="k">Days to test</div><div class="v">${daysLeft ?? '—'}</div><div class="s">${profile.test_date ? esc(profile.test_date) : '<a href="#/profile">Set date</a>'}</div></div>
-    <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} V${latestMock.verbal} DI${latestMock.di}` : ''}</div></div>
-    <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length} Qs</div><div class="s">${pct(weekCorrect, recent.length)}% correct</div></div>
-    <div class="card stat"><div class="k">Adaptive score</div><div class="v">${scores.total ?? '—'}</div><div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]}${scores.latest[k]?.section_score ?? '–'}`).join(' ')}${scores.total ? '' : ' · take all three'}${attempts.some(a => a.adaptive && prevBank(a)) ? '<br>previous-bank sectionals not counted' : ''}</div></div>
     <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
+    <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length}</div><div class="s">questions · ${pct(weekCorrect, recent.length)}% correct</div></div>
+    <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} · V${latestMock.verbal} · DI${latestMock.di}` : 'none recorded'}</div></div>
+    <div class="card stat"><div class="k">Test date</div><div class="v small">${profile.test_date ? new Date(profile.test_date + 'T00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'}</div><div class="s"><a href="#/profile">${profile.test_date ? 'Change' : 'Set date'}</a></div></div>
   </div>
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
-  <div class="sec-cards">${SECTIONS.map(secCard).join('')}</div>
   <div class="card"><h2>Recent attempts</h2>
-    ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${prevBank(a) ? ' <span class="lvl">previous bank</span>' : ''}</td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
+    ${attempts.length ? `<table class="list recent"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${prevBank(a) ? ' <span class="lvl">previous bank</span>' : ''}</td><td>${a.correct}/${a.total} <span class="muted">${pct(a.correct, a.total)}%</span>${a.adaptive && a.section_score ? ` · <b>${a.section_score}</b>` : ''}</td><td class="muted">${shortDate(a.finished_at)}, ${new Date(a.finished_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
   </div>`;
 }
 
@@ -572,7 +577,7 @@ async function viewAnalytics() {
     ${mocks.some(m => m.details?.subskills) ? `<h3>Sub-skill percentiles from official mocks</h3><table class="list"><thead><tr><th>Skill</th>${mocks.map(m => `<th>${m.taken_on}</th>`).join('')}</tr></thead><tbody>
       ${[...new Set(mocks.flatMap(m => Object.keys(m.details?.subskills || {})))].map(k => `<tr><td>${esc(k)}</td>${mocks.map(m => { const v = m.details?.subskills?.[k]; return `<td class="${v !== undefined && v < 30 ? 'slow' : ''}">${v ?? '—'}</td>`; }).join('')}</tr>`).join('')}</tbody></table>` : ''}`
     : '<p class="muted">No mocks recorded.</p>'}</div>
-  <div class="card"><h2>Practice volume, last 3 weeks</h2>${days.length ? `<div class="spark">${days.map(([d, [n, c]]) => `<div class="sp-col" title="${d}: ${n} questions, ${pct(c, n)}% correct"><span class="sp-bar" style="height:${100 * n / maxN}%"><span class="sp-ok" style="height:${pct(c, n)}%"></span></span><span class="sp-lbl">${d.slice(8)}</span></div>`).join('')}</div>` : '<p class="muted">No practice yet.</p>'}</div>
+  <div class="card"><h2>Practice volume, last 3 weeks</h2>${days.length ? `<p class="legend"><span><i class="l-ok"></i>Correct</span><span><i class="l-all"></i>Wrong</span></p><div class="spark">${days.map(([d, [n, c]]) => `<div class="sp-col" title="${d}: ${n} questions, ${pct(c, n)}% correct"><span class="sp-bar" style="height:${100 * n / maxN}%"><span class="sp-ok" style="height:${pct(c, n)}%"></span></span><span class="sp-lbl">${d.slice(8)}</span></div>`).join('')}</div>` : '<p class="muted">No practice yet.</p>'}</div>
   <div class="grid2">
     <div class="card"><h2>By section</h2>${table(group(r => SEC_LABEL[r.question.section]), 'Section')}</div>
     <div class="card"><h2>By question level (score band)</h2>${table(group(r => r.question.level_band || r.question.difficulty), 'Level')}</div>
