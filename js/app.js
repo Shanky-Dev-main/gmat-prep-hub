@@ -118,11 +118,16 @@ const TOPICS = {
   di: ['DS: Number properties', 'DS: Algebra & word problems', 'Two-Part Analysis', 'Table Analysis', 'Graphics Interpretation', 'Multi-Source Reasoning']
 };
 
+// The question bank each section is on now. The bank was rebuilt in December 2026 (version 3);
+// attempts taken on an earlier bank stay viewable but don't count toward scores.
+const BANK_VERSION = { quant: 2, verbal: 3, di: 2 };
+const prevBank = a => (a.rating_version || 0) < (BANK_VERSION[a.section] || 2);
+
 // Sets this account can take, and what it has done with each. Shared by Today and the section pages.
 async function loadSetData() {
   const uid = session.user.id;
   const [sets, attempts, seen, bankQs] = await Promise.all([
-    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind,rating_version,topic,level').eq('created_by', 'claude').order('id')),
+    must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind,rating_version,topic,level,retired').eq('created_by', 'claude').eq('retired', false).order('id')),
     must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score,rating_version').order('finished_at', { ascending: false }).limit(500)),
     seenSoFar(),
     fetchAll(() => sb.from('questions').select('id,stimulus_id').order('id'))
@@ -231,13 +236,13 @@ async function viewToday() {
     <div class="card stat"><div class="k">Days to test</div><div class="v">${daysLeft ?? '—'}</div><div class="s">${profile.test_date ? esc(profile.test_date) : '<a href="#/profile">Set date</a>'}</div></div>
     <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} V${latestMock.verbal} DI${latestMock.di}` : ''}</div></div>
     <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length} Qs</div><div class="s">${pct(weekCorrect, recent.length)}% correct</div></div>
-    <div class="card stat"><div class="k">Adaptive score</div><div class="v">${scores.total ?? '—'}</div><div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]}${scores.latest[k]?.section_score ?? '–'}`).join(' ')}${scores.total ? '' : ' · take all three'}${attempts.some(a => a.adaptive && a.rating_version === 1) ? '<br>old-rating sectionals not counted' : ''}</div></div>
+    <div class="card stat"><div class="k">Adaptive score</div><div class="v">${scores.total ?? '—'}</div><div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]}${scores.latest[k]?.section_score ?? '–'}`).join(' ')}${scores.total ? '' : ' · take all three'}${attempts.some(a => a.adaptive && prevBank(a)) ? '<br>previous-bank sectionals not counted' : ''}</div></div>
     <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
   </div>
   ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
   <div class="sec-cards">${SECTIONS.map(secCard).join('')}</div>
   <div class="card"><h2>Recent attempts</h2>
-    ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${a.rating_version === 1 ? ' <span class="lvl">old ratings</span>' : ''}</td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
+    ${attempts.length ? `<table class="list"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${prevBank(a) ? ' <span class="lvl">previous bank</span>' : ''}</td><td>${a.correct}/${a.total} (${pct(a.correct, a.total)}%)</td><td class="muted">${new Date(a.finished_at).toLocaleString()}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
   </div>`;
 }
 
@@ -361,8 +366,8 @@ async function startAdaptive(set) {
 // Latest adaptive section score for each section, and the total they add up to.
 function scoreSummary(attempts) {
   const latest = {};
-  // Attempts taken on the old, easier ratings (rating_version 1) overstate the level, so they are left out.
-  attempts.filter(a => a.adaptive && a.section_score && a.rating_version !== 1).forEach(a => { if (!latest[a.section] || a.finished_at > latest[a.section].finished_at) latest[a.section] = a; });
+  // Attempts taken on an earlier question bank are left out.
+  attempts.filter(a => a.adaptive && a.section_score && !prevBank(a)).forEach(a => { if (!latest[a.section] || a.finished_at > latest[a.section].finished_at) latest[a.section] = a; });
   const q = latest.quant?.section_score, v = latest.verbal?.section_score, d = latest.di?.section_score;
   return { latest, total: q && v && d ? totalScore(q, v, d) : null };
 }
@@ -390,6 +395,7 @@ async function viewResult(id) {
   main.innerHTML = `${note ? `<div class="flash warn">${esc(note)}</div>` : ''}
   <h1>${esc(att.title)}</h1>
   ${missingQs ? `<div class="flash warn">${missingQs} question${missingQs > 1 ? 's are' : ' is'} no longer in the question bank, so ${missingQs > 1 ? 'they are' : 'it is'} not listed below. Your score still counts ${missingQs > 1 ? 'them' : 'it'}.</div>` : ''}
+  ${!oldRated && att.section && prevBank(att) ? `<div class="flash warn">Taken on the previous question bank. In December 2026 the ${SEC_LABEL[att.section]} bank was rewritten to match official question length and difficulty, so this result is kept for your records but no longer counts toward your scores.</div>` : ''}
   ${oldRated ? `<div class="flash warn">Taken on the old, easier ratings. In December 2026 every question was re-rated on a stricter scale, and most of the old labels were one to two bands too high${rescored != null ? `, so the ${att.section_score} below overstates your level. <b>On the new ratings, these same answers score ${rescored}.</b>` : '.'} The question levels shown on this page are the new ratings.</div>` : ''}
   ${att.adaptive && att.section_score ? `<div class="cards">
     <div class="card stat big"><div class="k">${SEC_LABEL[att.section]} score</div><div class="v">${att.section_score}</div><div class="s">likely range ${Math.max(60, Math.round(att.section_score - 5 * att.theta_se))}–${Math.min(90, Math.round(att.section_score + 5 * att.theta_se))} · scale 60–90</div></div>
@@ -537,11 +543,14 @@ async function viewQuestion(id) {
 
 async function viewAnalytics() {
   const main = shell('analytics', '<div class="loadingtxt">Loading…</div>');
-  const [resp, mocks, errs] = await Promise.all([
-    fetchAll(() => sb.from('responses').select('correct,time_sec,created_at,answer,confidence,question:questions(section,qtype,subtopic,difficulty,level_band)').order('id')),
+  const [allResp, mocks, errs] = await Promise.all([
+    fetchAll(() => sb.from('responses').select('correct,time_sec,created_at,answer,confidence,question:questions(section,qtype,subtopic,difficulty,level_band,rating_version)').order('id')),
     must(sb.from('mock_results').select('*').order('taken_on')),
     must(sb.from('error_log').select('section,qtype,subtopic,reason,source'))
   ]);
+  // Answers to questions from an earlier bank are left out; their topics and levels no longer match.
+  const resp = allResp.filter(r => r.question && !prevBank(r.question));
+  const prevCount = allResp.length - resp.length;
   const group = keyFn => {
     const g = {};
     resp.forEach(r => { if (!r.question) return; const k = keyFn(r); g[k] = g[k] || { n: 0, c: 0, t: 0, tc: 0, tw: 0, nw: 0 }; const x = g[k]; x.n++; x.t += Number(r.time_sec); if (r.correct) { x.c++; x.tc += Number(r.time_sec); } else { x.nw++; x.tw += Number(r.time_sec); } });
@@ -557,6 +566,7 @@ async function viewAnalytics() {
   const errReasons = {}; errs.forEach(e => { errReasons[e.reason || 'other'] = (errReasons[e.reason || 'other'] || 0) + 1; });
 
   main.innerHTML = `<h1>Analytics</h1>
+  ${prevCount ? `<p class="muted">${plural(prevCount, 'answer')} to questions from the previous bank ${prevCount > 1 ? 'are' : 'is'} not included.</p>` : ''}
   <div class="card"><h2>Official mocks</h2>${mocks.length ? `<table class="list"><thead><tr><th>Date</th><th>Exam</th><th>Total</th><th>Quant</th><th>Verbal</th><th>DI</th><th>Weight</th></tr></thead><tbody>
     ${mocks.map(m => `<tr><td>${m.taken_on}</td><td>${esc(m.exam)}</td><td><b>${m.total}</b></td><td>${m.quant}</td><td>${m.verbal}</td><td>${m.di}</td><td class="muted">${esc(m.weight)}</td></tr>`).join('')}</tbody></table>
     ${mocks.some(m => m.details?.subskills) ? `<h3>Sub-skill percentiles from official mocks</h3><table class="list"><thead><tr><th>Skill</th>${mocks.map(m => `<th>${m.taken_on}</th>`).join('')}</tr></thead><tbody>
