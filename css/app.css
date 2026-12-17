@@ -245,7 +245,23 @@ input, select { font: inherit; font-size: 14px; padding: 7px 9px; border: 1px so
 
 /* Sign in */
 .login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--bg); }
-.login-card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 36px 34px 30px; width: 380px; max-width: 100%; }
+.login-card { position: relative; z-index: 2; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 36px 34px 30px; width: 380px; max-width: 100%; box-shadow: 0 0 0 8px var(--bg); }
+/* Backdrop: a faint answer sheet that thins out across the middle, where the 205–805 score scale runs behind the card. */
+.login { position: relative; overflow: hidden; }
+.lb { position: absolute; inset: 0; pointer-events: none; }
+.lb-sheet { position: absolute; inset: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); align-content: start; gap: 6px 40px; padding: 40px 56px; opacity: .75;
+  -webkit-mask-image: linear-gradient(#000 0 26%, transparent 38% 64%, #000 76%); mask-image: linear-gradient(#000 0 26%, transparent 38% 64%, #000 76%); }
+.lb-q { display: flex; align-items: center; gap: 9px; font: 500 12px var(--font); color: #bcc2cd; font-variant-numeric: tabular-nums; }
+.lb-q b { width: 22px; text-align: right; font-weight: 500; }
+.lb-q i { width: 19px; height: 19px; border: 1.5px solid #dde0e7; border-radius: 50%; font: 600 9px/16px var(--font); font-style: normal; text-align: center; color: #c9cdd6; }
+.lb-q i.on { background: var(--accent); border-color: var(--accent); color: #fff; opacity: .45; }
+.lb-track { position: absolute; left: 6vw; right: 6vw; top: 50%; transform: translateY(-50%); }
+.lb-scale { position: relative; height: 8px; border-radius: 4px; background: #e6e9ef; }
+.lb-scale span { position: absolute; top: 0; bottom: 0; border-left: 3px solid var(--bg); }
+.lb-scale span:first-child { border-left: 0; }
+.lb-scale i { position: absolute; top: 20px; left: 10px; font: 600 14px var(--font); font-style: normal; color: #aeb4c2; }
+.lb-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 70%; background: var(--accent); opacity: .3; border-radius: 4px; transform-origin: left; animation: fill-in 1.6s var(--ease) both; }
+.lb-ends { position: absolute; left: 0; right: 0; top: -70px; display: flex; justify-content: space-between; font: 600 44px/1 var(--font); letter-spacing: -.04em; color: #d6dae2; }
 .login-card h1 { margin: 0 0 6px; font-size: 26px; }
 .login-sub { margin: 0 0 26px; color: var(--muted); font-size: 15px; }
 .login-form { display: flex; flex-direction: column; gap: 14px; }

@@ -85,8 +85,21 @@ async function loadQuestions(ids) {
 // Accounts are created by the site owner; each username maps to an internal sign-in address.
 const usernameToEmail = u => `${u.trim().toLowerCase()}@users.gmat-prep-hub.app`;
 
+// Sign-in backdrop: a faint answer sheet (A–E bubbles, a few filled) crossed by the 205–805 score scale. Decorative only.
+function loginBackdrop() {
+  const bands = [[205, 555, 'Easy'], [555, 645, 'Medium'], [645, 705, 'Hard'], [705, 805, '700+']];
+  let sheet = '';
+  for (let n = 1; n <= 200; n++) {
+    const on = n % 3 === 0 ? (n * 7 + 3) % 5 : -1;
+    sheet += `<div class="lb-q"><b>${n}</b>${'ABCDE'.split('').map((L, i) => `<i${i === on ? ' class="on"' : ''}>${L}</i>`).join('')}</div>`;
+  }
+  return `<div class="lb" aria-hidden="true"><div class="lb-sheet">${sheet}</div>
+    <div class="lb-track"><div class="lb-ends"><span>205</span><span>805</span></div>
+      <div class="lb-scale">${bands.map(([a, b, l]) => `<span style="left:${(a - 205) / 6}%;width:${(b - a) / 6}%"><i>${l}</i></span>`).join('')}<div class="lb-fill"></div></div></div></div>`;
+}
+
 function viewLogin() {
-  app.innerHTML = `<div class="login"><div class="login-card">
+  app.innerHTML = `<div class="login">${loginBackdrop()}<div class="login-card">
     <h1>GMAT Prep Hub</h1>
     <p class="login-sub">Sign in to continue your practice.</p>
     <form class="login-form">
