@@ -58,12 +58,21 @@ async function fetchAll(build) {
 
 // What this account has already been shown in any test: question ids, and the passages or
 // data sets (stimuli) those questions belonged to.
-async function seenSoFar() {
-  const rows = await fetchAll(() => sb.from('responses').select('question_id,correct,question:questions(stimulus_id)').order('id'));
-  return {
-    ids: new Set(rows.map(r => r.question_id)),
-    stims: new Set(rows.map(r => r.question?.stimulus_id).filter(Boolean))
-  };
+// Questions in a test left with Save and exit are held for that test too, so resuming never repeats one
+// elsewhere; pass that set's id as exceptSetId when resuming it.
+async function seenSoFar(exceptSetId = null) {
+  const [rows, drafts] = await Promise.all([
+    fetchAll(() => sb.from('responses').select('question_id,correct,question:questions(stimulus_id)').order('id')),
+    must(sb.from('attempt_drafts').select('set_id,question_ids'))
+  ]);
+  const ids = new Set(rows.map(r => r.question_id));
+  const stims = new Set(rows.map(r => r.question?.stimulus_id).filter(Boolean));
+  const held = drafts.filter(dr => dr.set_id !== exceptSetId).flatMap(dr => dr.question_ids);
+  if (held.length) {
+    const hq = await must(sb.from('questions').select('id,stimulus_id').in('id', held));
+    hq.forEach(q => { ids.add(q.id); if (q.stimulus_id) stims.add(q.stimulus_id); });
+  }
+  return { ids, stims };
 }
 
 // No repeats: drop any question already seen, and any question whose passage or data set was already shown.
@@ -141,12 +150,15 @@ const prevBank = a => (a.rating_version || 0) < (BANK_VERSION[a.section] || 2);
 // Sets this account can take, and what it has done with each. Shared by Today and the section pages.
 async function loadSetData() {
   const uid = session.user.id;
-  const [sets, attempts, seen, bankQs] = await Promise.all([
+  const [sets, attempts, seen, bankQs, draftRows] = await Promise.all([
     must(sb.from('sets').select('id,name,description,section,question_ids,time_limit_sec,for_user,created_by,created_at,kind,rating_version,topic,level,retired').eq('created_by', 'claude').eq('retired', false).order('id')),
     must(sb.from('attempts').select('id,set_id,title,correct,total,finished_at,adaptive,section,section_score,rating_version').order('finished_at', { ascending: false }).limit(500)),
     seenSoFar(),
-    fetchAll(() => sb.from('questions').select('id,stimulus_id').order('id'))
+    fetchAll(() => sb.from('questions').select('id,stimulus_id').order('id')),
+    must(sb.from('attempt_drafts').select('set_id,answered,total,remaining_sec,updated_at,set:sets(name,section,kind,topic)').order('updated_at', { ascending: false }))
   ]);
+  // Tests left with Save and exit, by set: they show only Resume until they are finished.
+  const drafts = Object.fromEntries(draftRows.map(dr => [dr.set_id, dr]));
   const qById = Object.fromEntries(bankQs.map(q => [q.id, q]));
   const doneSets = new Set(attempts.map(a => a.set_id));
   const lastAttempt = {};
@@ -155,8 +167,11 @@ async function loadSetData() {
   const freshCount = s => s.kind === 'adaptive' ? (doneSets.has(s.id) ? 0 : 1) : unseenOnly(s.question_ids.map(id => qById[id]).filter(Boolean), seen).length;
   const qCount = s => s.kind === 'adaptive' ? SECTION_SIZE[s.section] : s.question_ids.length;
   const assigned = sets.filter(s => s.for_user === uid || s.for_user === null).sort((a, b) => (a.kind === 'adaptive' ? 0 : 1) - (b.kind === 'adaptive' ? 0 : 1) || a.id - b.id);
-  return { attempts, assigned, freshCount, qCount, lastAttempt, doneSets };
+  return { attempts, assigned, freshCount, qCount, lastAttempt, doneSets, drafts, draftRows };
 }
+
+// "6 of 10 answered, 14:20 left" for a test waiting to be resumed.
+const draftMeta = dr => `Paused: ${dr.answered} of ${dr.total} answered, ${fmtSec(dr.remaining_sec)} left`;
 
 const LEVEL_BAND = { easy: 'below 555', medium: '555–645', hard: '645–705', '700+': '705 and up' };
 const minutes = s => Math.round((s.time_limit_sec || 0) / 60);
@@ -175,6 +190,7 @@ const rowItem = (title, meta, act, extra = '') =>
 // What can be done with one set: the last result, and Start while it still has unseen questions.
 function setActs(s, d, label) {
   const fresh = d.freshCount(s), att = d.lastAttempt[s.id], total = d.qCount(s);
+  if (d.drafts[s.id]) return `<a class="go resume" href="#/set/${s.id}" aria-label="Resume ${label}">Resume</a>`;
   const res = att ? `<a class="res" href="#/result/${att.id}" aria-label="${label}: result">${att.adaptive && att.section_score ? `<b>${att.section_score}</b>` : `<b>${att.correct}</b>/${att.total}`}</a>` : '';
   if (s.kind === 'adaptive') return res || `<a class="go" href="#/set/${s.id}" aria-label="Start ${label}">Start</a>`;
   if (!fresh) return res || '<span class="muted">Seen</span>';
@@ -201,6 +217,8 @@ async function viewSection(sec) {
     let marked = false;
     return `<div class="chips">${list.map((s, i) => {
       const fresh = d.freshCount(s), att = d.lastAttempt[s.id], n = i + 1, what = `${esc(topic)}, ${lbl}, sprint ${n}`;
+      const dr = d.drafts[s.id];
+      if (dr) { marked = true; return `<a class="chip paused" href="#/set/${s.id}" title="Sprint ${n}: ${draftMeta(dr)}" aria-label="Resume ${what}. ${draftMeta(dr)}"><span>${n}</span>Resume</a>`; }
       if (att) return `<a class="chip done" href="#/result/${att.id}" title="Sprint ${n}: ${att.correct} of ${att.total}" aria-label="${what}: result ${att.correct} of ${att.total}"><span>${n}</span>${att.correct}/${att.total}</a>`;
       if (!fresh) return `<span class="chip seen" title="Sprint ${n}: questions already seen elsewhere">${n}</span>`;
       const next = !marked; marked = true;
@@ -214,11 +232,12 @@ async function viewSection(sec) {
       if (!list.length) return rowItem(esc(t), '', '<span class="muted">Coming soon</span>');
       if (list.length > 1) {
         const qs = list.map(s => s.question_ids.length), lo = Math.min(...qs), hi = Math.max(...qs);
-        const meta = `${list.length} sprints of ${lo === hi ? lo : `${lo}–${hi}`} questions, ${lo === hi ? '' : 'about '}${minutes(list[0])} min each`;
+        const paused = list.map((s, i) => d.drafts[s.id] ? `Sprint ${i + 1} paused: ${d.drafts[s.id].answered} of ${d.drafts[s.id].total} answered, ${fmtSec(d.drafts[s.id].remaining_sec)} left` : '').filter(Boolean)[0];
+        const meta = paused || `${list.length} sprints of ${lo === hi ? lo : `${lo}–${hi}`} questions, ${lo === hi ? '' : 'about '}${minutes(list[0])} min each`;
         return rowItem(esc(t), meta, '', chips(t, lbl, list));
       }
       const s = list[0], att = d.lastAttempt[s.id];
-      return rowItem(esc(t), att ? `Done ${new Date(att.finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : '', setActs(s, d, `${esc(t)}, ${lbl}`));
+      return rowItem(esc(t), d.drafts[s.id] ? draftMeta(d.drafts[s.id]) : att ? `Done ${new Date(att.finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : '', setActs(s, d, `${esc(t)}, ${lbl}`));
     }).join('');
   };
   const tab = ([k, l]) => `<button type="button" role="tab" id="tab-${k === '700+' ? '700' : k}" aria-controls="lvl-panel" aria-selected="${k === cur}" tabindex="${k === cur ? 0 : -1}" data-l="${k}">${l}<span class="tab-n">${doneAt(k)}/${at(k).length}</span></button>`;
@@ -227,7 +246,7 @@ async function viewSection(sec) {
   <header class="page-head"><h1>${SEC_LABEL[sec]}</h1>
     <p class="page-sub">${latest ? `Latest sectional score <b>${latest.section_score}</b>, ${new Date(latest.finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : 'No sectional score yet. Start with a sectional mock to find your level.'}</p></header>
   <section class="block" aria-labelledby="h-mocks"><div class="block-head"><h2 id="h-mocks">Sectional mocks</h2><p class="muted">Adaptive, ${SECTION_SIZE[sec]} questions in 45 minutes, scored 60–90</p></div>
-    ${mocks.length ? `<ul class="rows">${mocks.map(s => rowItem(esc(cleanName(s)), d.lastAttempt[s.id] ? `Taken ${new Date(d.lastAttempt[s.id].finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : 'Not taken', setActs(s, d, esc(cleanName(s))))).join('')}</ul>` : '<p class="empty">No sectional mocks yet.</p>'}
+    ${mocks.length ? `<ul class="rows">${mocks.map(s => rowItem(esc(cleanName(s)), d.drafts[s.id] ? draftMeta(d.drafts[s.id]) : d.lastAttempt[s.id] ? `Taken ${new Date(d.lastAttempt[s.id].finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : 'Not taken', setActs(s, d, esc(cleanName(s))))).join('')}</ul>` : '<p class="empty">No sectional mocks yet.</p>'}
   </section>
   ${sprints.length ? `<section class="block" aria-labelledby="h-sprints"><div class="block-head"><h2 id="h-sprints">Sprints</h2><p class="muted">One level, mixed topics, real pace</p></div>
     <ul class="rows">${sprints.map(s => rowItem(esc(cleanName(s)), `${d.qCount(s)} questions, ${minutes(s)} min`, setActs(s, d, esc(cleanName(s))))).join('')}</ul></section>` : ''}
@@ -306,9 +325,15 @@ async function viewToday() {
   // Next up: reviews due, then one thing per section. No sectional score yet means a sectional first;
   // after that, the topic sprint at your level whose topic you've practised least.
   const next = [];
+  // Paused tests first: they hold their questions until finished.
+  d.draftRows.forEach(dr => {
+    const s = dr.set || {}, no = ((s.name || '').match(/Sprint (\d+)/) || [])[1];
+    const name = s.kind === 'topic' ? `${s.topic}${no ? `, sprint ${no}` : ''}` : (s.name || 'Practice set').replace(/^(Quant|Verbal|DI|Data Insights) · /, '');
+    next.push(rowItem(esc(name), `${SEC_LABEL[s.section] ? `${SEC_LABEL[s.section]}. ` : ''}${draftMeta(dr)}`, `<a class="go resume" href="#/set/${dr.set_id}">Resume</a>`));
+  });
   if (due.length) next.push(rowItem('Review missed questions', `${plural(due.length, 'question')} due in your error log`, '<a class="go" href="#/errors">Review</a>'));
   SECTIONS.forEach(k => {
-    const ss = assigned.filter(s => s.section === k);
+    const ss = assigned.filter(s => s.section === k && !d.drafts[s.id]);
     const mock = ss.find(s => s.kind === 'adaptive' && freshCount(s) > 0);
     const lv = levelFor(scores.latest[k]);
     const lvLabel = LEVELS.find(([x]) => x === lv)[1];
@@ -425,7 +450,22 @@ async function viewPractice() {
 async function viewSet(id) {
   app.innerHTML = '<div class="boot">Loading…</div>';
   const set = await must(sb.from('sets').select('*').eq('id', id).single());
-  if (set.kind === 'adaptive') return startAdaptive(set);
+  const [draft] = await must(sb.from('attempt_drafts').select('*').eq('set_id', set.id).limit(1));
+  if (set.kind === 'adaptive') return startAdaptive(set, draft);
+  const exits = {
+    onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
+    onExit: () => { location.hash = SECTIONS.includes(set.section) ? `#/${set.section}` : '#/today'; }
+  };
+  if (draft) {
+    // Resume a test left with Save and exit: the same questions, answers and time left.
+    const questions = await loadQuestions(draft.question_ids);
+    startExam(app, {
+      title: set.name, userName: profile.display_name || '', questions, section: set.section || 'mixed', setId: set.id,
+      timeLimitSec: draft.remaining_sec, resume: draft.state,
+      confirmResponses: profile.focus?.confirm_responses === true, ...exits
+    });
+    return;
+  }
   const [all, seen] = await Promise.all([loadQuestions(set.question_ids), seenSoFar()]);
   const questions = unseenOnly(all, seen);
   const section = set.section || 'mixed';
@@ -446,16 +486,16 @@ async function viewSet(id) {
 }
 
 // Adaptive sectional: questions are picked one at a time from this account's unseen adaptive pool.
-async function startAdaptive(set) {
+async function startAdaptive(set, draft = null) {
   const sec = set.section;
   const [done, poolRows, seen] = await Promise.all([
     must(sb.from('attempts').select('id').eq('set_id', set.id).limit(1)),
     fetchAll(() => sb.from('questions').select('*').eq('section', sec).eq('pool', 'adaptive').eq('active', true).is('owner', null).order('id')),
-    seenSoFar()
+    seenSoFar(draft ? set.id : null)
   ]);
   if (done.length) { location.hash = `#/result/${done[0].id}`; return; }
   const pool = unseenOnly(poolRows, seen);
-  if (!poolIsEnough(sec, pool)) {
+  if (!draft && !poolIsEnough(sec, pool)) {
     const main = shell('', '');
     main.innerHTML = `<h1>${esc(set.name)}</h1><div class="card"><p>There aren't enough questions you haven't seen yet to run a full adaptive ${SEC_LABEL[sec]} section. Ask Claude to add a new batch.</p><p><a href="#/${sec}">Back to ${SEC_LABEL[sec]}</a></p></div>`;
     return;
@@ -464,9 +504,12 @@ async function startAdaptive(set) {
   const stims = stimIds.length ? await must(sb.from('stimuli').select('*').in('id', stimIds)) : [];
   const byId = Object.fromEntries(stims.map(s => [s.id, s]));
   pool.forEach(q => { q.stim = q.stimulus_id ? byId[q.stimulus_id] : null; });
+  // Resuming: the questions already shown come back in order, and the engine carries on from its saved state.
+  const shown = draft ? (await loadQuestions(draft.question_ids)) : [];
   startExam(app, {
     title: set.name, userName: profile.display_name || '', section: sec, setId: set.id,
-    adaptive: createAdaptive(sec, pool), timeLimitSec: SECTION_TIME[sec],
+    adaptive: createAdaptive(sec, pool, { init: draft?.state?.engine || null }), questions: shown, resume: draft?.state || null,
+    timeLimitSec: draft ? draft.remaining_sec : SECTION_TIME[sec],
     confirmResponses: profile.focus?.confirm_responses === true,
     onDone: attemptId => { location.hash = `#/result/${attemptId}`; },
     onExit: () => { location.hash = SECTIONS.includes(set.section) ? `#/${set.section}` : '#/today'; }

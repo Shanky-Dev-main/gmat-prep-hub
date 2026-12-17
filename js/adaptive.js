@@ -115,14 +115,16 @@ export function poolIsEnough(section, pool) {
 }
 
 // pool: unseen questions for this section (with qtype, level_band, subtopic, stimulus_id).
-export function createAdaptive(section, pool, { rand = Math.random, topK = 4, start = 0.5 } = {}) {
+// init: the engine's saved state from state(), to resume a section left with Save and exit.
+export function createAdaptive(section, pool, { rand = Math.random, topK = 4, start = 0.5, init = null } = {}) {
   const n = SECTION_SIZE[section];
   const items = pool.map(q => ({ q, p: itemParams(q) }));
-  const used = new Set();
-  const usedSub = new Set();
-  const slots = plan(section, rand);
-  let slot = 0;
-  let served = 0;
+  const used = new Set(init?.used || []);
+  const usedSub = new Set(init?.usedSub || []);
+  const slots = init?.slots || plan(section, rand);
+  let slot = init?.slot || 0;
+  let served = init?.served || 0;
+  const state = () => ({ slots, slot, served, used: [...used], usedSub: [...usedSub] });
   const pick = arr => arr[Math.floor(rand() * Math.min(topK, arr.length))];
   const thetaNow = history => history.length ? estimate(history.map(h => ({ p: itemParams(h.q), correct: h.correct }))).theta : start;
 
@@ -166,7 +168,7 @@ export function createAdaptive(section, pool, { rand = Math.random, topK = 4, st
     return got.map(x => x.q);
   }
 
-  return { n, next, thetaNow };
+  return { n, next, thetaNow, state };
 }
 
 // Final score from the final answers. history: [{ q, correct }] for questions shown.

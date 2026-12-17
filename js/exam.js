@@ -23,17 +23,27 @@ const ICON = {
 
 export function startExam(root, opts) {
   const { title, userName = '', timeLimitSec, setId, section, confirmResponses = false, onDone, onExit } = opts;
+  // A test left with Save and exit comes back with its saved state (from attempt_drafts) and carries on.
+  const resume = opts.resume || null;
   // Adaptive sections start empty: each next question is chosen from the first answers so far.
+  // On resume, the questions already shown are passed in and the engine continues from its saved state.
   const engine = opts.adaptive || null;
-  const questions = engine ? [] : opts.questions;
+  const questions = engine ? [...(opts.questions || [])] : opts.questions;
   const n = engine ? engine.n : questions.length;
-  const firstCorrect = [];
+  const firstCorrect = resume?.firstCorrect ? [...resume.firstCorrect] : [];
   const pathSoFar = () => questions.map((q, i) => ({ q, correct: firstCorrect[i] }));
   const st = {
     phase: 'intro', idx: 0, answers: {}, times: {}, bookmarks: new Set(), confidence: {}, notes: {},
     edited: new Set(), editsLeft: 3, remaining: timeLimitSec, paused: false, readOnly: false,
     startedAt: null, enterAt: null, warned: false, timer: null, reviewOrigin: {}, finished: false
   };
+  if (resume) Object.assign(st, {
+    answers: resume.answers || {}, times: resume.times || {}, bookmarks: new Set(resume.bookmarks || []),
+    confidence: resume.confidence || {}, notes: resume.notes || {}, edited: new Set(resume.edited || []),
+    editsLeft: resume.editsLeft ?? 3, remaining: resume.remaining ?? timeLimitSec, warned: !!resume.warned,
+    startedAt: resume.startedAt ? new Date(resume.startedAt) : null
+  });
+  const answeredCount = () => questions.filter((q, i) => st.answers[i]).length;
 
   root.innerHTML = `
   <div class="exam">
@@ -56,14 +66,16 @@ export function startExam(root, opts) {
         ${['low', 'medium', 'high'].map(c => `<button class="conf-btn" data-c="${c}" type="button">${c[0].toUpperCase() + c.slice(1)}</button>`).join('')}
       </div>
       <span class="ex-spacer"></span>
-      <button class="ex-link ex-end" type="button">End</button>
+      <button class="ex-link ex-end" type="button">Exit</button>
       <button class="ex-link ex-pause" type="button">Pause <span class="ic">${ICON.pause}</span></button>
       <button class="ex-link ex-review-back" type="button" hidden>Review &amp; Edit <span class="ic">${ICON.next}</span></button>
       <button class="ex-link ex-next" type="button"><span class="lbl">Next</span> <span class="ic">${ICON.next}</span></button>
     </div>
     <div class="ex-body"></div>
     <div class="ex-loading" hidden><div class="spinner"></div><div>Loading…</div></div>
-    <div class="ex-paused" hidden><div class="ex-paused-box"><h2>Paused</h2><p>The timer is stopped and the question is hidden.</p><button class="ex-btn ex-resume" type="button">Resume</button></div></div>
+    <div class="ex-paused" hidden><div class="ex-paused-box"><h2>Paused</h2><p>The timer is stopped and the question is hidden.</p>
+      <div class="ex-paused-btns"><button class="ex-btn ex-resume" type="button">Resume</button><button class="ex-btn ex-saveexit" type="button">Save and exit</button><button class="ex-btn ex-endexam" type="button">End exam</button></div>
+      <p class="ex-paused-note">Save and exit keeps your place and the time left; you can resume later from any device. End exam finishes now and shows your results.</p></div></div>
     <div class="ex-modal-wrap" hidden><div class="ex-modal" role="dialog" aria-modal="true"></div></div>
     <div class="ex-panel ex-notes" hidden>
       <div class="ex-panel-head">Notes <span class="ex-notes-q"></span><button class="ex-panel-x" type="button" aria-label="Close notes">&#10005;</button></div>
@@ -103,18 +115,19 @@ export function startExam(root, opts) {
     });
     $('.ex-notes-btn').disabled = !inQ();
     $('.ex-pause').hidden = st.phase === 'intro' || st.finished;
-    $('.ex-end').hidden = st.finished;
+    $('.ex-end').hidden = st.phase !== 'intro';
     $('.ex-review-back').hidden = st.phase !== 'reviewq';
     $('.ex-next').hidden = st.phase === 'reviewq' || st.finished;
-    $('.ex-next .lbl').textContent = st.phase === 'intro' ? 'Start' : st.phase === 'review' ? 'End Section' : 'Next';
+    $('.ex-next .lbl').textContent = st.phase === 'intro' ? (resume ? 'Resume' : 'Start') : st.phase === 'review' ? 'End Section' : 'Next';
     $('.ex-notes-q').textContent = inQ() ? `(question ${st.idx + 1})` : '';
   }
 
   function tick() {
     // The exam screen was left (back button or a link): stop the clock instead of ticking on a removed page.
-    if (!examEl.isConnected) { clearInterval(st.timer); return; }
+    if (!examEl.isConnected) { clearInterval(st.timer); if (!st.finished) { if (inQ()) leaveQuestion(); saveDraft(); } return; }
     if (st.finished || st.paused) return;
     st.remaining -= 1;
+    if (st.remaining % 30 === 0) saveDraft();
     if (!st.warned && st.remaining <= 300 && st.remaining > 0 && timeLimitSec > 600) {
       st.warned = true;
       modal('Time Warning', 'You have 5 minutes remaining in this section.', [{ label: 'OK' }]);
@@ -174,9 +187,52 @@ export function startExam(root, opts) {
     }
   }
 
+  // Progress is saved to the account after every answer, on pause, every 30 seconds and when the page is hidden,
+  // so Save and exit (or a closed tab) can be resumed. Saves run one at a time; the latest state always wins.
+  let saving = null, saveAgain = false;
+  function draftState() {
+    const times = { ...st.times };
+    if (inQ() && st.enterAt != null) times[st.idx] = (times[st.idx] || 0) + (performance.now() - st.enterAt) / 1000;
+    return {
+      phase: st.phase === 'intro' ? 'q' : st.phase, idx: st.idx, answers: st.answers, times,
+      bookmarks: [...st.bookmarks], confidence: st.confidence, notes: st.notes, edited: [...st.edited],
+      editsLeft: st.editsLeft, remaining: Math.max(0, Math.round(st.remaining)), warned: st.warned,
+      startedAt: st.startedAt?.toISOString() || null, firstCorrect, engine: engine ? engine.state() : null
+    };
+  }
+  async function saveDraft() {
+    if (st.finished || !setId || (st.phase === 'intro' && !resume)) return true;
+    if (saving) { saveAgain = true; return saving; }
+    saving = (async () => {
+      let ok = true;
+      do {
+        saveAgain = false;
+        const state = draftState();
+        const { error } = await sb.from('attempt_drafts').upsert({
+          set_id: setId, question_ids: questions.map(q => q.id), answered: answeredCount(), total: n,
+          remaining_sec: state.remaining, state, updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id,set_id' });
+        ok = !error;
+      } while (saveAgain && !st.finished);
+      saving = null;
+      return ok;
+    })();
+    return saving;
+  }
+
   function showIntro() {
     st.phase = 'intro';
     const sec = SECTION_NAMES[section] || 'Practice Set';
+    if (resume) {
+      body.innerHTML = `<div class="intro">
+        <h2>${esc(sec)}</h2>
+        <p><b>${esc(title)}</b></p>
+        <ul><li>Answered so far: ${answeredCount()} of ${n}</li><li>Time left: ${fmt(st.remaining)}</li></ul>
+        <p>You saved this ${engine ? 'section' : 'set'} and left. Your answers, bookmarks, confidence ratings and notes are as you left them.</p>
+        <p>Click <b>Resume</b> to carry on. The clock starts again when you do.</p></div>`;
+      renderTop();
+      return;
+    }
     body.innerHTML = `<div class="intro">
       <h2>${esc(sec)}</h2>
       <p><b>${esc(title)}</b></p>
@@ -190,9 +246,21 @@ export function startExam(root, opts) {
 
   async function next() {
     if (st.phase === 'intro') {
+      st.timer = setInterval(tick, 1000);
+      if (resume) {
+        // Back to where it was left: the review screen, or the first question not yet answered.
+        const firstOpen = questions.findIndex((q, i) => !st.answers[i]);
+        const atReview = resume.phase === 'review' || resume.phase === 'reviewq' || (firstOpen < 0 && questions.length >= n);
+        if (atReview) { loading(showReview); return; }
+        st.phase = 'q';
+        let i = firstOpen < 0 ? questions.length : firstOpen;
+        if (engine && i >= questions.length && questions.length < n) questions.push(...engine.next(pathSoFar()));
+        if (i >= questions.length) { loading(showReview); return; }
+        loading(() => enterQuestion(i));
+        return;
+      }
       st.phase = 'q';
       st.startedAt = new Date();
-      st.timer = setInterval(tick, 1000);
       if (engine) questions.push(...engine.next([]));
       loading(() => enterQuestion(0));
       return;
@@ -211,8 +279,9 @@ export function startExam(root, opts) {
       firstCorrect[st.idx] = isCorrect(questions[st.idx], ans);
       leaveQuestion();
       if (engine && st.idx === questions.length - 1 && questions.length < n) questions.push(...engine.next(pathSoFar()));
-      if (st.idx < questions.length - 1) loading(() => enterQuestion(st.idx + 1));
-      else loading(showReview);
+      if (st.idx < questions.length - 1) { st.idx += 1; loading(() => enterQuestion(st.idx)); }
+      else { st.phase = 'review'; loading(showReview); }
+      saveDraft();
       return;
     }
     if (st.phase === 'review') {
@@ -261,6 +330,7 @@ export function startExam(root, opts) {
       st.answers[i] = ans;
     }
     leaveQuestion();
+    saveDraft();
     loading(showReview);
   }
 
@@ -294,6 +364,7 @@ export function startExam(root, opts) {
       st.answers[cur] = ans;
     }
     leaveQuestion();
+    saveDraft();
     st.phase = 'review';
     openForReview(i);
   }
@@ -304,7 +375,33 @@ export function startExam(root, opts) {
     $('.ex-paused').hidden = !p;
     if (p && inQ()) leaveQuestion();
     if (!p && inQ()) st.enterAt = performance.now();
-    if (!p) $('.ex-pause').focus(); else $('.ex-resume').focus();
+    if (!p) $('.ex-pause').focus(); else { $('.ex-resume').focus(); saveDraft(); }
+  }
+
+  // Save and exit: nothing is scored or shown; the test waits to be resumed.
+  async function saveAndExit() {
+    const btn = $('.ex-saveexit');
+    btn.disabled = true; btn.textContent = 'Saving…';
+    const ok = await saveDraft();
+    btn.disabled = false; btn.textContent = 'Save and exit';
+    if (!ok) { await modal('Could Not Save', 'Your progress could not be saved. Check your connection and try again, or resume the test.', [{ label: 'OK' }]); return; }
+    st.finished = true;
+    clearInterval(st.timer);
+    calc?.hide();
+    onExit && onExit();
+  }
+
+  // End exam: finish now and score it. Unanswered questions count as wrong (in a sectional, questions
+  // not reached lower the score, as on the official exam).
+  async function endExam() {
+    const text = engine
+      ? 'End this section now? It will be scored as it stands: questions you have not reached lower your score, as on the official exam. You will then see your results and the solutions.'
+      : 'End this set now? Unanswered questions count as wrong and as seen. You will then see your results and the solutions for every question.';
+    const ok = await modal('End Exam', text, [{ label: 'End exam', value: true }, { label: 'Cancel', value: false }]);
+    if (!ok) return;
+    $('.ex-paused').hidden = true;
+    st.paused = false;
+    finish();
   }
 
   function timeUp() {
@@ -343,6 +440,9 @@ export function startExam(root, opts) {
       if (error) throw error;
       const { error: e2 } = await sb.from('responses').insert(rows.map(r => ({ ...r, attempt_id: att.id })));
       if (e2) throw e2;
+      // The test now counts; its saved progress is no longer needed. Wait for any save still in flight first,
+      // so it can't recreate the draft after the delete.
+      if (setId) { if (saving) await saving; await sb.from('attempt_drafts').delete().eq('set_id', setId); }
       onDone && onDone(att.id);
     } catch (err) {
       localStorage.setItem('unsaved-attempt', JSON.stringify({ title, setId, rows, at: Date.now() }));
@@ -385,13 +485,16 @@ export function startExam(root, opts) {
   $('.ex-calc-btn').addEventListener('click', () => calc?.toggle());
   $('.ex-pause').addEventListener('click', () => setPaused(true));
   $('.ex-resume').addEventListener('click', () => setPaused(false));
-  $('.ex-end').addEventListener('click', async () => {
-    if (st.phase === 'intro') { onExit && onExit(); return; }
-    // Always saved: questions you've seen count as seen, so they never come up again.
-    const choice = await modal('End Exam', 'End now and save what you have answered so far? Unanswered questions count as wrong, and every question in this set counts as seen.', [{ label: 'Save and end', value: 'save' }, { label: 'Cancel', value: null }]);
-    if (choice === 'save') { if (inQ()) leaveQuestion(); finish(); }
-  });
-  window.addEventListener('beforeunload', e => { if (st.phase !== 'intro' && !st.finished) { e.preventDefault(); e.returnValue = ''; } });
+  // Exit is only offered before the clock starts; once started, leaving goes through Pause.
+  $('.ex-end').addEventListener('click', () => { if (st.phase === 'intro') onExit && onExit(); });
+  $('.ex-saveexit').addEventListener('click', saveAndExit);
+  $('.ex-endexam').addEventListener('click', endExam);
+  // Closing the tab or switching away counts as Save and exit: the latest state is saved.
+  const onHide = () => {
+    if (!examEl.isConnected || st.finished) { document.removeEventListener('visibilitychange', onHide); return; }
+    if (document.visibilityState === 'hidden') saveDraft();
+  };
+  document.addEventListener('visibilitychange', onHide);
 
   showIntro();
 }

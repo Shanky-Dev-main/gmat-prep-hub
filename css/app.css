@@ -110,6 +110,12 @@ a.chip:hover { text-decoration: none; border-color: var(--accent); color: var(--
 .chip.done span { color: #5d8c72; font-weight: 400; }
 a.chip.done:hover { background: #dcefe4; border-color: transparent; color: var(--ok); }
 .chip.seen { color: var(--muted); background: var(--line-2); border-color: transparent; }
+/* A paused sprint: amber, the only one you can act on until it is finished. */
+.chip.paused { border-color: #e7c27a; background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+.chip.paused span { color: #b68a3a; font-weight: 400; }
+a.chip.paused:hover { background: #ffecc4; border-color: #d9a84a; color: var(--warn); }
+.go.resume { border-color: #e7c27a; background: var(--warn-bg); color: var(--warn); }
+.go.resume:hover { background: var(--warn); border-color: var(--warn); color: #fff; }
 
 /* Panels */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-panel); padding: 22px 24px; }
