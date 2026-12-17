@@ -87,7 +87,7 @@ const usernameToEmail = u => `${u.trim().toLowerCase()}@users.gmat-prep-hub.app`
 
 function viewLogin() {
   app.innerHTML = `<div class="login"><div class="login-card">
-    <h1>GMAT <span class="grad-text">Prep Hub</span></h1>
+    <h1>GMAT Prep Hub</h1>
     <p class="login-sub">Sign in to continue your practice.</p>
     <form class="login-form">
       <label>Username<input name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
@@ -142,22 +142,31 @@ async function loadSetData() {
   const freshCount = s => s.kind === 'adaptive' ? (doneSets.has(s.id) ? 0 : 1) : unseenOnly(s.question_ids.map(id => qById[id]).filter(Boolean), seen).length;
   const qCount = s => s.kind === 'adaptive' ? SECTION_SIZE[s.section] : s.question_ids.length;
   const assigned = sets.filter(s => s.for_user === uid || s.for_user === null).sort((a, b) => (a.kind === 'adaptive' ? 0 : 1) - (b.kind === 'adaptive' ? 0 : 1) || a.id - b.id);
-  const setAction = s => {
-    const fresh = freshCount(s), total = qCount(s);
-    const res = doneSets.has(s.id) ? `<a href="#/result/${lastAttempt[s.id].id}">Result</a>` : '';
-    if (s.kind === 'adaptive') return res || `<a class="btn primary small" href="#/set/${s.id}">Start</a>`;
-    if (!fresh) return res || '<span class="muted">Already seen in other sets</span>';
-    const start = `<a class="btn primary small" href="#/set/${s.id}">${fresh < total ? `Start (${fresh} new)` : 'Start'}</a>`;
-    return res ? `${res} · ${start}` : start;
-  };
-  return { attempts, assigned, freshCount, qCount, setAction, lastAttempt, doneSets };
+  return { attempts, assigned, freshCount, qCount, lastAttempt, doneSets };
 }
 
-function setTable(list, d) {
-  return `<div class="table-scroll"><table class="list sets"><thead><tr><th>Set</th><th>Questions</th><th>Time</th><th></th></tr></thead><tbody>
-    ${list.map(s => `<tr class="${d.freshCount(s) ? '' : 'done'}"><td><b>${esc(s.name.replace(/^(Quant|Verbal|DI|Data Insights) · /, ''))}</b><div class="muted">${esc(s.description || '')}</div></td>
-      <td>${d.qCount(s)}</td><td>${Math.round((s.time_limit_sec || 0) / 60)} min</td><td class="nowrap">${d.setAction(s)}</td></tr>`).join('')}
-  </tbody></table></div>`;
+const LEVEL_BAND = { easy: 'below 555', medium: '555–645', hard: '645–705', '700+': '705 and up' };
+const minutes = s => Math.round((s.time_limit_sec || 0) / 60);
+const cleanName = s => s.name.replace(/^(Quant|Verbal|DI|Data Insights) · /, '');
+// The topic-sprint level that matches a sectional score; Medium until there is one.
+const levelFor = att => {
+  if (!att?.section_score) return 'medium';
+  const t = totalAtLevel(att.section_score);
+  return t >= 705 ? '700+' : t >= 645 ? 'hard' : t >= 555 ? 'medium' : 'easy';
+};
+
+// One line in a list: name and details on the left, what you can do on the right.
+const rowItem = (title, meta, act, extra = '') =>
+  `<li class="ri${extra ? ' ri-wide' : ''}"><div class="ri-main"><span class="ri-title">${title}</span>${meta ? `<span class="ri-meta">${meta}</span>` : ''}</div>${extra}<div class="ri-act">${act}</div></li>`;
+
+// What can be done with one set: the last result, and Start while it still has unseen questions.
+function setActs(s, d, label) {
+  const fresh = d.freshCount(s), att = d.lastAttempt[s.id], total = d.qCount(s);
+  const res = att ? `<a class="res" href="#/result/${att.id}" aria-label="${label}: result">${att.adaptive && att.section_score ? `<b>${att.section_score}</b>` : `<b>${att.correct}</b>/${att.total}`}</a>` : '';
+  if (s.kind === 'adaptive') return res || `<a class="go" href="#/set/${s.id}" aria-label="Start ${label}">Start</a>`;
+  if (!fresh) return res || '<span class="muted">Seen</span>';
+  const go = `<a class="go" href="#/set/${s.id}" aria-label="Start ${label}">${att || fresh < total ? `${fresh} new` : 'Start'}</a>`;
+  return res + go;
 }
 
 // One page per section: adaptive mocks, sprints, and topic sprints by level.
@@ -169,56 +178,101 @@ async function viewSection(sec) {
   const sprints = ss.filter(s => s.kind === 'fixed');
   const topicSets = ss.filter(s => s.kind === 'topic' && s.topic && s.level);
   const latest = scoreSummary(d.attempts).latest[sec];
-  // A cell with several sprints lists them as numbered chips: a score once taken, the next untaken one highlighted.
-  const chips = (topic, lvl, list) => {
-    let nextMarked = false;
+  const at = k => topicSets.filter(s => s.level === k);
+  const doneAt = k => at(k).filter(s => d.lastAttempt[s.id]).length;
+  const saved = localStorage.getItem(`level-${sec}`);
+  let cur = LEVELS.some(([k]) => k === saved) ? saved : levelFor(latest);
+
+  // Several sprints for one topic and level show as numbered chips: score once taken, the next one outlined.
+  const chips = (topic, lbl, list) => {
+    let marked = false;
     return `<div class="chips">${list.map((s, i) => {
-      const fresh = d.freshCount(s), att = d.lastAttempt[s.id], n = i + 1, what = `${esc(topic)}, ${lvl}, sprint ${n}`;
-      if (att) return `<a class="chip done" href="#/result/${att.id}" title="Sprint ${n}: ${att.correct} of ${att.total}" aria-label="${what}: result ${att.correct} of ${att.total}"><b>${n}</b>${att.correct}/${att.total}</a>`;
+      const fresh = d.freshCount(s), att = d.lastAttempt[s.id], n = i + 1, what = `${esc(topic)}, ${lbl}, sprint ${n}`;
+      if (att) return `<a class="chip done" href="#/result/${att.id}" title="Sprint ${n}: ${att.correct} of ${att.total}" aria-label="${what}: result ${att.correct} of ${att.total}"><span>${n}</span>${att.correct}/${att.total}</a>`;
       if (!fresh) return `<span class="chip seen" title="Sprint ${n}: questions already seen elsewhere">${n}</span>`;
-      const isNext = !nextMarked; nextMarked = true;
-      return `<a class="chip${isNext ? ' next' : ''}" href="#/set/${s.id}" title="Sprint ${n}: ${s.question_ids.length} questions, ${Math.round(s.time_limit_sec / 60)} min" aria-label="Start ${what}">${n}</a>`;
+      const next = !marked; marked = true;
+      return `<a class="chip${next ? ' next' : ''}" href="#/set/${s.id}" title="Sprint ${n}: ${s.question_ids.length} questions, ${minutes(s)} min" aria-label="Start ${what}">${n}</a>`;
     }).join('')}</div>`;
   };
-  const cell = (topic, lvl) => {
-    const all = topicSets.filter(x => x.topic === topic && x.level === lvl);
-    const s = all[0];
-    const lbl = LEVELS.find(([k]) => k === lvl)[1];
-    if (!s) return `<td class="tcell" data-l="${lbl}"><span class="muted">Coming soon</span></td>`;
-    if (all.length > 1) return `<td class="tcell" data-l="${lbl}">${chips(topic, lbl, all)}</td>`;
-    const fresh = d.freshCount(s), att = d.lastAttempt[s.id];
-    const res = att ? `<a href="#/result/${att.id}" aria-label="${esc(topic)}, ${lvl}: result ${att.correct} of ${att.total}">${att.correct}/${att.total}</a>` : '';
-    const start = fresh ? `<a class="btn small ${att ? '' : 'primary'}" href="#/set/${s.id}" aria-label="Start ${esc(topic)}, ${lvl}">${att ? `Do ${fresh} new` : 'Start'}</a>` : '';
-    return `<td class="tcell" data-l="${lbl}">${[res, start].filter(Boolean).join(' ') || '<span class="muted">Seen</span>'}</td>`;
+  const topicRows = k => {
+    const lbl = LEVELS.find(([x]) => x === k)[1];
+    return TOPICS[sec].map(t => {
+      const list = at(k).filter(s => s.topic === t);
+      if (!list.length) return rowItem(esc(t), '', '<span class="muted">Coming soon</span>');
+      if (list.length > 1) {
+        const qs = list.map(s => s.question_ids.length), lo = Math.min(...qs), hi = Math.max(...qs);
+        const meta = `${list.length} sprints of ${lo === hi ? lo : `${lo}–${hi}`} questions, ${lo === hi ? '' : 'about '}${minutes(list[0])} min each`;
+        return rowItem(esc(t), meta, '', chips(t, lbl, list));
+      }
+      const s = list[0], att = d.lastAttempt[s.id];
+      return rowItem(esc(t), att ? `Done ${new Date(att.finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : '', setActs(s, d, `${esc(t)}, ${lbl}`));
+    }).join('');
   };
-  const missing = TOPICS[sec].some(t => LEVELS.some(([k]) => !topicSets.find(x => x.topic === t && x.level === k)));
-  const topicTime = topicSets[0] ? Math.round(topicSets[0].time_limit_sec / 60) : null;
+  const tab = ([k, l]) => `<button type="button" role="tab" id="tab-${k === '700+' ? '700' : k}" aria-controls="lvl-panel" aria-selected="${k === cur}" tabindex="${k === cur ? 0 : -1}" data-l="${k}">${l}<span class="tab-n">${doneAt(k)}/${at(k).length}</span></button>`;
 
   main.innerHTML = `
-  <h1>${SEC_LABEL[sec]}</h1>
-  <nav class="subnav" aria-label="On this page"><a href="#mocks">Sectional mocks</a>${sprints.length ? '<a href="#sprints">Sprints</a>' : ''}<a href="#topics">Topic sprints</a></nav>
-  <section class="card" id="mocks" aria-labelledby="h-mocks"><h2 id="h-mocks">Sectional mocks <span class="muted">adaptive, ${SECTION_SIZE[sec]} questions in 45 min, scored 60–90</span></h2>
-    ${latest ? `<p>Latest score: <b>${latest.section_score}</b> <span class="muted">(${new Date(latest.finished_at).toLocaleDateString()})</span></p>` : ''}
-    ${mocks.length ? setTable(mocks, d) : '<p class="muted">No sectional mocks yet.</p>'}
+  <header class="page-head"><h1>${SEC_LABEL[sec]}</h1>
+    <p class="page-sub">${latest ? `Latest sectional score <b>${latest.section_score}</b>, ${new Date(latest.finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : 'No sectional score yet. Start with a sectional mock to find your level.'}</p></header>
+  <section class="block" aria-labelledby="h-mocks"><div class="block-head"><h2 id="h-mocks">Sectional mocks</h2><p class="muted">Adaptive, ${SECTION_SIZE[sec]} questions in 45 minutes, scored 60–90</p></div>
+    ${mocks.length ? `<ul class="rows">${mocks.map(s => rowItem(esc(cleanName(s)), d.lastAttempt[s.id] ? `Taken ${new Date(d.lastAttempt[s.id].finished_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}` : 'Not taken', setActs(s, d, esc(cleanName(s))))).join('')}</ul>` : '<p class="empty">No sectional mocks yet.</p>'}
   </section>
-  ${sprints.length ? `<section class="card" id="sprints" aria-labelledby="h-sprints"><h2 id="h-sprints">Sprints <span class="muted">one level, mixed topics, real pace</span></h2>
-    ${setTable(sprints, d)}
-  </section>` : ''}
-  <section class="card" id="topics" aria-labelledby="h-topics"><h2 id="h-topics">Topic sprints <span class="muted">${sec === 'verbal' ? 'CR: 10 mixed questions, 20 min. RC: 4 passages, 13–15 questions, about 27 min' : `10 questions on one topic at one level${topicTime ? `, ${topicTime} min` : ''}`}</span></h2>
-    <div class="table-scroll"><table class="list topic-grid${TOPICS[sec].length <= 3 ? ' multi' : ''}"><thead><tr><th scope="col">Topic</th>${LEVELS.map(([, l]) => `<th scope="col">${l}</th>`).join('')}</tr></thead><tbody>
-      ${TOPICS[sec].map(t => `<tr><th scope="row">${esc(t)}</th>${LEVELS.map(([k]) => cell(t, k)).join('')}</tr>`).join('')}
-    </tbody></table></div>
-    <p class="muted">Easy is below 555 level, Medium 555–645, Hard 645–705, 700+ from 705.${missing ? ' "Coming soon" sprints are still being written.' : ''}</p>
+  ${sprints.length ? `<section class="block" aria-labelledby="h-sprints"><div class="block-head"><h2 id="h-sprints">Sprints</h2><p class="muted">One level, mixed topics, real pace</p></div>
+    <ul class="rows">${sprints.map(s => rowItem(esc(cleanName(s)), `${d.qCount(s)} questions, ${minutes(s)} min`, setActs(s, d, esc(cleanName(s))))).join('')}</ul></section>` : ''}
+  <section class="block" aria-labelledby="h-topics"><div class="block-head"><h2 id="h-topics">Topic sprints</h2><p class="muted">Practice by topic at one level, at real pace</p></div>
+    <div class="seg" role="tablist" aria-label="Level">${LEVELS.map(tab).join('')}</div>
+    <div id="lvl-panel" role="tabpanel" aria-labelledby="tab-${cur === '700+' ? '700' : cur}"><p class="band-note"></p><ul class="rows"></ul></div>
   </section>
-  <p class="muted">You never see the same question twice. If a fixed set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>`;
-  // The router owns the URL hash, so in-page links scroll instead of changing it.
-  main.querySelectorAll('.subnav a').forEach(a => a.addEventListener('click', e => {
-    e.preventDefault();
-    const target = main.querySelector(a.getAttribute('href'));
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    target.querySelector('h2').focus({ preventScroll: true });
-  }));
-  main.querySelectorAll('section.card > h2').forEach(h => { h.tabIndex = -1; });
+  <p class="foot">You never see the same question twice. If a set includes questions you've already met elsewhere, they're skipped and the time is cut to match.</p>`;
+
+  const panel = main.querySelector('#lvl-panel');
+  const tabs = [...main.querySelectorAll('[role=tab]')];
+  const show = (k, animate) => {
+    cur = k;
+    tabs.forEach(b => { const on = b.dataset.l === k; b.setAttribute('aria-selected', on); b.tabIndex = on ? 0 : -1; if (on) panel.setAttribute('aria-labelledby', b.id); });
+    // One sprint per topic (Quant, DI): the note gives the size once instead of on every row.
+    const one = at(k).length && TOPICS[sec].every(t => at(k).filter(s => s.topic === t).length <= 1) ? at(k)[0] : null;
+    panel.querySelector('.band-note').textContent = `${LEVELS.find(([x]) => x === k)[1]}: questions at the ${LEVEL_BAND[k]} level.${one ? ` Each sprint is ${one.question_ids.length} questions in ${minutes(one)} minutes.` : ''}`;
+    panel.querySelector('.rows').innerHTML = topicRows(k);
+    if (animate) { panel.classList.remove('swap'); void panel.offsetWidth; panel.classList.add('swap'); }
+  };
+  tabs.forEach((b, i) => {
+    b.addEventListener('click', () => { localStorage.setItem(`level-${sec}`, b.dataset.l); show(b.dataset.l, true); });
+    b.addEventListener('keydown', e => {
+      const j = e.key === 'ArrowRight' ? (i + 1) % tabs.length : e.key === 'ArrowLeft' ? (i + tabs.length - 1) % tabs.length : e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : -1;
+      if (j < 0) return;
+      e.preventDefault(); tabs[j].focus(); tabs[j].click();
+    });
+  });
+  show(cur, false);
+}
+
+// The 205–805 total-score scale with the level bands, your adaptive total and your target.
+function scoreTrack(total, target, official) {
+  const at = v => `${((Math.min(805, Math.max(205, v)) - 205) / 6).toFixed(2)}%`;
+  const bands = [[205, 555, 'Easy'], [555, 645, 'Medium'], [645, 705, 'Hard'], [705, 805, '700+']];
+  return `<div class="track" role="img" aria-label="Score scale 205 to 805.${total ? ` Your adaptive total is ${total}.` : ''}${target ? ` Target ${target}.` : ''}${official ? ` Last official mock ${official}.` : ''}">
+    <div class="track-line">${bands.map(([a, b, l]) => `<span class="band" style="left:${at(a)};width:${((b - a) / 6).toFixed(2)}%"><i>${l}</i></span>`).join('')}
+      ${total ? `<span class="fill" style="width:${at(total)}"></span><span class="mk now" style="--x:${at(total)}"><b>${total}</b></span>` : ''}
+      ${official ? `<span class="mk off" style="--x:${at(official)}" title="Last official mock ${official}"></span>` : ''}
+      ${target ? `<span class="mk tgt" style="--x:${at(target)}"><em><b>${target}</b> target</em></span>` : ''}
+    </div>
+    <div class="track-ends"><span>205</span><span>805</span></div></div>`;
+}
+
+// If the target label would touch your score above the scale, it moves below the line,
+// and any level name it would cover there is hidden. Measured from the final positions, not the animation.
+function fitTrack(root) {
+  const line = root.querySelector('.track-line'), tgt = line?.querySelector('.mk.tgt');
+  if (!tgt) return;
+  tgt.classList.remove('below');
+  line.querySelectorAll('.band i').forEach(i => { i.style.visibility = ''; });
+  const W = line.clientWidth, x = el => parseFloat(el.style.getPropertyValue('--x') || el.style.left) / 100 * W;
+  const em = tgt.querySelector('em'), tx = x(tgt), span = [tx - em.offsetWidth / 2, tx + em.offsetWidth / 2];
+  const now = line.querySelector('.mk.now'), nb = now?.querySelector('b');
+  const hit = (a, b) => a[0] < b[1] + 8 && b[0] < a[1] + 8;
+  if (!nb || !hit(span, [x(now) - nb.offsetWidth / 2, x(now) + nb.offsetWidth / 2])) return;
+  tgt.classList.add('below');
+  line.querySelectorAll('.band').forEach(b => { const i = b.querySelector('i'), l = x(b) + i.offsetLeft; if (hit(span, [l, l + i.offsetWidth])) i.style.visibility = 'hidden'; });
 }
 
 async function viewToday() {
@@ -229,38 +283,64 @@ async function viewToday() {
     must(sb.from('mock_results').select('*').order('taken_on', { ascending: false })),
     must(sb.from('responses').select('correct,time_sec,created_at').gte('created_at', addDays(today(), -6)))
   ]);
-  const { attempts, assigned, freshCount } = d;
+  const { attempts, assigned, freshCount, lastAttempt } = d;
   const scores = scoreSummary(attempts);
   const daysLeft = profile.test_date ? Math.ceil((new Date(profile.test_date) - new Date(today())) / 864e5) : null;
   const weekCorrect = recent.filter(r => r.correct).length;
   const latestMock = mocks[0];
-  const secCard = k => {
+  const shortDate = x => new Date(x).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+
+  // Next up: reviews due, then one thing per section. No sectional score yet means a sectional first;
+  // after that, the topic sprint at your level whose topic you've practised least.
+  const next = [];
+  if (due.length) next.push(rowItem('Review missed questions', `${plural(due.length, 'question')} due in your error log`, '<a class="go" href="#/errors">Review</a>'));
+  SECTIONS.forEach(k => {
     const ss = assigned.filter(s => s.section === k);
-    const todo = kind => ss.filter(s => s.kind === kind && freshCount(s) > 0).length;
-    return `<a class="card sec-card" href="#/${k}"><h2>${SEC_LABEL[k]}</h2>
-      <div class="v">${scores.latest[k]?.section_score ?? '—'}</div><div class="muted">latest sectional score</div>
-      <ul><li>${plural(todo('adaptive'), 'sectional mock')} to do</li>${todo('fixed') ? `<li>${plural(todo('fixed'), 'sprint')} to do</li>` : ''}<li>${plural(todo('topic'), 'topic sprint')} to do</li></ul></a>`;
-  };
+    const mock = ss.find(s => s.kind === 'adaptive' && freshCount(s) > 0);
+    const lv = levelFor(scores.latest[k]);
+    const lvLabel = LEVELS.find(([x]) => x === lv)[1];
+    const tried = t => ss.filter(s => s.kind === 'topic' && s.topic === t && lastAttempt[s.id]).length;
+    const sprint = ss.filter(s => s.kind === 'topic' && s.level === lv && !lastAttempt[s.id] && freshCount(s) > 0)
+      .sort((a, b) => tried(a.topic) - tried(b.topic) || a.id - b.id)[0];
+    const pick = !scores.latest[k] && mock ? mock : sprint || mock;
+    if (!pick) return;
+    const meta = pick.kind === 'adaptive' ? `${SEC_LABEL[k]}, adaptive, ${SECTION_SIZE[k]} questions in 45 min` : `${SEC_LABEL[k]}, ${lvLabel} level, ${pick.question_ids.length} questions, ${minutes(pick)} min`;
+    const sprintNo = (pick.name.match(/Sprint (\d+)/) || [])[1];
+    const title = pick.kind === 'topic' ? `${pick.topic}${sprintNo ? `, sprint ${sprintNo}` : ''}` : cleanName(pick);
+    next.push(rowItem(esc(title), meta, `<a class="go" href="#/set/${pick.id}">Start</a>`));
+  });
 
   const first = esc((profile.display_name || '').trim().split(' ')[0]);
   const longDate = new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
-  const sub = [daysLeft != null ? `<b>${daysLeft}</b> days to your test` : '<a href="#/profile">Set your test date</a>', profile.target_score ? `target <b>${profile.target_score}</b>` : ''].filter(Boolean).join(' · ');
-  const shortDate = d => new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const sectionsTaken = k => assigned.filter(s => s.section === k && s.kind === 'adaptive' && lastAttempt[s.id] && !prevBank(lastAttempt[s.id])).length;
+  const ofMocks = k => assigned.filter(s => s.section === k && s.kind === 'adaptive').length;
   main.innerHTML = `
-  <div class="hero"><div><p class="eyebrow">${longDate}</p><h1>Hi ${first}</h1><p class="hero-sub">${sub}</p></div>
-    <div class="hero-score"><div class="k">Adaptive score</div><div class="v ${scores.total ? 'grad-text' : ''}">${scores.total ?? '—'}</div>
-      <div class="s">${['quant', 'verbal', 'di'].map(k => `${{ quant: 'Q', verbal: 'V', di: 'DI' }[k]} <b>${scores.latest[k]?.section_score ?? '–'}</b>`).join(' · ')}${scores.total ? '' : '<br>take all three sectionals for a total'}${attempts.some(a => a.adaptive && prevBank(a)) ? '<br>previous-bank sectionals not counted' : ''}</div></div></div>
-  <div class="sec-cards">${SECTIONS.map(secCard).join('')}</div>
-  <div class="cards">
-    <div class="card stat ${due.length ? 'warn' : ''}"><div class="k">Reviews due</div><div class="v">${due.length}</div><div class="s"><a href="#/errors">Open error log</a></div></div>
-    <div class="card stat"><div class="k">Last 7 days</div><div class="v">${recent.length}</div><div class="s">questions · ${pct(weekCorrect, recent.length)}% correct</div></div>
-    <div class="card stat"><div class="k">Last official mock</div><div class="v">${latestMock ? latestMock.total : '—'}</div><div class="s">${latestMock ? `Q${latestMock.quant} · V${latestMock.verbal} · DI${latestMock.di}` : 'none recorded'}</div></div>
-    <div class="card stat"><div class="k">Test date</div><div class="v small">${profile.test_date ? new Date(profile.test_date + 'T00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'}</div><div class="s"><a href="#/profile">${profile.test_date ? 'Change' : 'Set date'}</a></div></div>
+  <header class="page-head today-head"><div><h1>Hi ${first}</h1>
+    <p class="page-sub">${daysLeft != null ? `${plural(daysLeft, 'day')} to your test` : '<a href="#/profile">Set your test date</a>'}${profile.target_score ? `, aiming for ${profile.target_score}` : ''}.</p></div>
+    <p class="today-date">${longDate}</p></header>
+  <section class="panel score" aria-labelledby="h-score">
+    <div class="score-top"><h2 id="h-score">Adaptive score</h2><p class="muted">${scores.total ? 'From your latest sectional in each section' : 'Take a sectional in all three sections to see your total'}</p></div>
+    ${scoreTrack(scores.total, profile.target_score, latestMock?.total)}
+    <div class="secs">${SECTIONS.map(k => `<a class="sec" href="#/${k}"><span class="sec-name">${SEC_LABEL[k]}</span><span class="sec-v">${scores.latest[k]?.section_score ?? '–'}</span><span class="sec-meta">${sectionsTaken(k)} of ${ofMocks(k)} sectionals</span></a>`).join('')}</div>
+    ${attempts.some(a => a.adaptive && prevBank(a)) ? '<p class="fine">Sectionals taken on the previous question bank are not counted.</p>' : ''}
+  </section>
+  <div class="today-grid">
+    <section class="block" aria-labelledby="h-next"><div class="block-head"><h2 id="h-next">Next up</h2></div>
+      ${next.length ? `<ul class="rows">${next.join('')}</ul>` : '<p class="empty">Everything is done for now. Ask Claude for a new batch.</p>'}</section>
+    <aside class="block side" aria-label="This week">
+      <dl class="facts">
+        <div><dt>Last 7 days</dt><dd>${plural(recent.length, 'question')}</dd><dd class="muted">${recent.length ? `${pct(weekCorrect, recent.length)}% correct` : 'Nothing yet this week'}</dd></div>
+        <div><dt>Reviews due</dt><dd>${due.length}</dd><dd><a href="#/errors">Open error log</a></dd></div>
+        <div><dt>Last official mock</dt><dd>${latestMock ? latestMock.total : 'None yet'}</dd><dd class="muted">${latestMock ? `Q ${latestMock.quant}, V ${latestMock.verbal}, DI ${latestMock.di}` : 'Add one under Analytics'}</dd></div>
+      </dl></aside>
   </div>
-  ${profile.focus?.today ? `<div class="card"><h2>Today's plan</h2><div class="plan">${profile.focus.today}</div></div>` : ''}
-  <div class="card"><h2>Recent attempts</h2>
-    ${attempts.length ? `<table class="list recent"><tbody>${attempts.slice(0, 8).map(a => `<tr><td><a href="#/result/${a.id}">${esc(a.title)}</a>${prevBank(a) ? ' <span class="lvl">previous bank</span>' : ''}</td><td>${a.correct}/${a.total} <span class="muted">${pct(a.correct, a.total)}%</span>${a.adaptive && a.section_score ? ` · <b>${a.section_score}</b>` : ''}</td><td class="muted">${shortDate(a.finished_at)}, ${new Date(a.finished_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing attempted yet.</p>'}
-  </div>`;
+  ${profile.focus?.today ? `<section class="block" aria-labelledby="h-plan"><div class="block-head"><h2 id="h-plan">Today's plan</h2></div><div class="panel plan">${profile.focus.today}</div></section>` : ''}
+  <section class="block" aria-labelledby="h-recent"><div class="block-head"><h2 id="h-recent">Recent attempts</h2></div>
+    ${attempts.length ? `<ul class="rows">${attempts.slice(0, 6).map(a => rowItem(`<a href="#/result/${a.id}">${esc(a.title.replace(/ · /g, ', '))}</a>${prevBank(a) ? ' <span class="lvl">previous bank</span>' : ''}`, `${shortDate(a.finished_at)}, ${new Date(a.finished_at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`, `<span class="res-plain">${a.adaptive && a.section_score ? `<b>${a.section_score}</b>` : `<b>${a.correct}</b>/${a.total}`}</span>`)).join('')}</ul>` : '<p class="empty">Nothing attempted yet. Pick something from Next up.</p>'}
+  </section>`;
+  fitTrack(main);
+  const refit = () => { if (main.isConnected) fitTrack(main); else window.removeEventListener('resize', refit); };
+  window.addEventListener('resize', refit);
 }
 
 async function viewPractice() {
