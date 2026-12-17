@@ -99,7 +99,21 @@ table.list.sets th:nth-child(4) { width: 190px; }
 table.topic-grid { min-width: 620px; }
 table.topic-grid th[scope=row] { text-align: left; font-weight: 500; width: 34%; }
 table.topic-grid th[scope=col]:not(:first-child), table.topic-grid td.tcell { text-align: center; width: 16.5%; }
-table.topic-grid td.tcell a:not(.btn) { font-variant-numeric: tabular-nums; font-weight: 600; margin-right: 6px; }
+table.topic-grid td.tcell a:not(.btn):not(.chip) { font-variant-numeric: tabular-nums; font-weight: 600; margin-right: 6px; }
+/* Numbered sprint chips: quiet outlines; one accent for the next sprint, green for done. */
+.chips { display: flex; flex-wrap: wrap; gap: 5px; justify-content: center; }
+.chip { display: inline-flex; align-items: center; gap: 5px; min-width: 28px; height: 28px; padding: 0 8px; justify-content: center;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink-2);
+  font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; text-decoration: none;
+  transition: border-color .15s ease, background-color .15s ease, color .15s ease, transform .15s ease; }
+a.chip:hover { border-color: var(--brand); color: var(--brand-ink); background: var(--tint); transform: translateY(-1px); }
+.chip.next { border-color: var(--brand); color: var(--brand-ink); font-weight: 600; }
+table.topic-grid.multi th[scope=row] { width: 20%; }
+table.topic-grid.multi th[scope=col]:not(:first-child), table.topic-grid.multi td.tcell { width: 20%; }
+.chip.done { border-color: transparent; background: var(--ok-bg); color: var(--ok); }
+.chip.done b { font-weight: 500; color: var(--muted); }
+.chip.seen { color: var(--muted); background: var(--line-2); border-color: transparent; }
+@media (prefers-reduced-motion: reduce) { .chip { transition: none; } a.chip:hover { transform: none; } }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
 

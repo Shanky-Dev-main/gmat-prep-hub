@@ -115,7 +115,8 @@ const LEVELS = [['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard'], ['700+
 // Topic sprint rows on each section page, in this order. A set's `topic` must match one of these.
 const TOPICS = {
   quant: ['Number properties', 'Percents, ratios & fractions', 'Algebra, exponents & roots', 'Inequalities & absolute value', 'Sequences & functions', 'Rates, work & word problems', 'Statistics & overlapping sets', 'Counting & probability'],
-  verbal: ['CR: Assumption', 'CR: Strengthen', 'CR: Weaken', 'CR: Inference', 'CR: Explain a discrepancy', 'CR: Evaluate & plans', 'CR: Flaw & boldface', 'Reading Comprehension A', 'Reading Comprehension B'],
+  // Verbal has several numbered sprints per level: 7 mixed CR sprints and 5 RC sprints (4 passages each).
+  verbal: ['Critical Reasoning', 'Reading Comprehension'],
   di: ['DS: Number properties', 'DS: Algebra & word problems', 'Two-Part Analysis', 'Table Analysis', 'Graphics Interpretation', 'Multi-Source Reasoning']
 };
 
@@ -168,10 +169,23 @@ async function viewSection(sec) {
   const sprints = ss.filter(s => s.kind === 'fixed');
   const topicSets = ss.filter(s => s.kind === 'topic' && s.topic && s.level);
   const latest = scoreSummary(d.attempts).latest[sec];
+  // A cell with several sprints lists them as numbered chips: a score once taken, the next untaken one highlighted.
+  const chips = (topic, lvl, list) => {
+    let nextMarked = false;
+    return `<div class="chips">${list.map((s, i) => {
+      const fresh = d.freshCount(s), att = d.lastAttempt[s.id], n = i + 1, what = `${esc(topic)}, ${lvl}, sprint ${n}`;
+      if (att) return `<a class="chip done" href="#/result/${att.id}" title="Sprint ${n}: ${att.correct} of ${att.total}" aria-label="${what}: result ${att.correct} of ${att.total}"><b>${n}</b>${att.correct}/${att.total}</a>`;
+      if (!fresh) return `<span class="chip seen" title="Sprint ${n}: questions already seen elsewhere">${n}</span>`;
+      const isNext = !nextMarked; nextMarked = true;
+      return `<a class="chip${isNext ? ' next' : ''}" href="#/set/${s.id}" title="Sprint ${n}: ${s.question_ids.length} questions, ${Math.round(s.time_limit_sec / 60)} min" aria-label="Start ${what}">${n}</a>`;
+    }).join('')}</div>`;
+  };
   const cell = (topic, lvl) => {
-    const s = topicSets.find(x => x.topic === topic && x.level === lvl);
+    const all = topicSets.filter(x => x.topic === topic && x.level === lvl);
+    const s = all[0];
     const lbl = LEVELS.find(([k]) => k === lvl)[1];
     if (!s) return `<td class="tcell" data-l="${lbl}"><span class="muted">Coming soon</span></td>`;
+    if (all.length > 1) return `<td class="tcell" data-l="${lbl}">${chips(topic, lbl, all)}</td>`;
     const fresh = d.freshCount(s), att = d.lastAttempt[s.id];
     const res = att ? `<a href="#/result/${att.id}" aria-label="${esc(topic)}, ${lvl}: result ${att.correct} of ${att.total}">${att.correct}/${att.total}</a>` : '';
     const start = fresh ? `<a class="btn small ${att ? '' : 'primary'}" href="#/set/${s.id}" aria-label="Start ${esc(topic)}, ${lvl}">${att ? `Do ${fresh} new` : 'Start'}</a>` : '';
@@ -190,8 +204,8 @@ async function viewSection(sec) {
   ${sprints.length ? `<section class="card" id="sprints" aria-labelledby="h-sprints"><h2 id="h-sprints">Sprints <span class="muted">one level, mixed topics, real pace</span></h2>
     ${setTable(sprints, d)}
   </section>` : ''}
-  <section class="card" id="topics" aria-labelledby="h-topics"><h2 id="h-topics">Topic sprints <span class="muted">10 questions on one topic at one level${topicTime ? `, ${topicTime} min` : ''}</span></h2>
-    <div class="table-scroll"><table class="list topic-grid"><thead><tr><th scope="col">Topic</th>${LEVELS.map(([, l]) => `<th scope="col">${l}</th>`).join('')}</tr></thead><tbody>
+  <section class="card" id="topics" aria-labelledby="h-topics"><h2 id="h-topics">Topic sprints <span class="muted">${sec === 'verbal' ? 'CR: 10 mixed questions, 20 min. RC: 4 passages, 13–15 questions, about 27 min' : `10 questions on one topic at one level${topicTime ? `, ${topicTime} min` : ''}`}</span></h2>
+    <div class="table-scroll"><table class="list topic-grid${TOPICS[sec].length <= 3 ? ' multi' : ''}"><thead><tr><th scope="col">Topic</th>${LEVELS.map(([, l]) => `<th scope="col">${l}</th>`).join('')}</tr></thead><tbody>
       ${TOPICS[sec].map(t => `<tr><th scope="row">${esc(t)}</th>${LEVELS.map(([k]) => cell(t, k)).join('')}</tr>`).join('')}
     </tbody></table></div>
     <p class="muted">Easy is below 555 level, Medium 555–645, Hard 645–705, 700+ from 705.${missing ? ' "Coming soon" sprints are still being written.' : ''}</p>
